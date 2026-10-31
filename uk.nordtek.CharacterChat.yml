@@ -1,0 +1,54 @@
+app-id: uk.nordtek.CharacterChat
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: characterchat
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Keyring fallback when the Secret portal is not available (e.g. KDE: KWallet's Secret Service).
+  - --talk-name=org.freedesktop.secrets
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - '*.a'
+modules:
+  - name: libmmdchat
+    buildsystem: cmake-ninja
+    subdir: native
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .flatpak-builder
+          - build
+          - build-dir
+          - repo
+
+  - name: characterchat
+    buildsystem: simple
+    build-commands:
+      - install -d /app/share/characterchat/python
+      - cp -r characterchat /app/share/characterchat/python/
+      - find /app/share/characterchat/python -name '__pycache__' -prune -exec rm -rf {} +
+      - python3 -m compileall -q /app/share/characterchat/python
+      - install -Dm755 bin/characterchat /app/bin/characterchat
+      - install -Dm644 data/THIRD_PARTY_LICENSES.txt /app/share/characterchat/THIRD_PARTY_LICENSES.txt
+      - install -Dm644 data/uk.nordtek.CharacterChat.desktop /app/share/applications/uk.nordtek.CharacterChat.desktop
+      - install -Dm644 data/uk.nordtek.CharacterChat.metainfo.xml /app/share/metainfo/uk.nordtek.CharacterChat.metainfo.xml
+      - install -Dm644 data/icons/uk.nordtek.CharacterChat.svg /app/share/icons/hicolor/scalable/apps/uk.nordtek.CharacterChat.svg
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .flatpak-builder
+          - build
+          - build-dir
+          - repo
+          - native
+          - tests

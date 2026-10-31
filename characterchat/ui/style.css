@@ -1,0 +1,13 @@
+.default-background { background-image: linear-gradient(to bottom, #1B2A49, #6A4C93); }
+.scrim { background-color: black; }
+.topbar { background-color: alpha(black, 0.35); padding: 4px 6px; color: white; }
+.topbar button { color: white; }
+.status-chip { background-color: alpha(@window_bg_color, 0.85); border-radius: 999px; padding: 4px 10px; margin-bottom: 4px; }
+.error-banner { background-color: alpha(@error_bg_color, 0.92); color: @error_fg_color; border-radius: 12px; padding: 6px 10px; margin-bottom: 4px; }
+.error-banner button { color: @error_fg_color; }
+.input-row { background-color: alpha(@window_bg_color, 0.85); padding: 8px 12px; }
+.bubble { border-radius: 16px; padding: 8px 12px; }
+.bubble-user { background-color: alpha(@accent_bg_color, 0.92); color: @accent_fg_color; }
+.bubble-assistant { background-color: alpha(@window_bg_color, 0.9); color: @window_fg_color; }
+.persona { min-height: 140px; }
+.topbar windowcontrols button { color: white; }

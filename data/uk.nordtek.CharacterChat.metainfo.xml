@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>uk.nordtek.CharacterChat</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Character Chat</name>
+  <name xml:lang="ja">キャラクターチャット</name>
+  <summary>Chat with your own MMD characters</summary>
+  <summary xml:lang="ja">自分のMMDキャラクターとおしゃべり</summary>
+  <description>
+    <p>Import your own MMD model (PMX) and motions (VMD) and chat with the character using your own LLM API key
+      (OpenAI-compatible, Anthropic, Gemini, Sakana). Replies stream in with emotion tags that drive the character's
+      expressions and motions. Optionally, short conversation summaries are written to one dedicated Notion database
+      via Notion's MCP server, and the AI can search and read only inside that database.</p>
+    <p>No models, motions or textures are bundled. There is no developer server: API keys are stored in your
+      keyring and requests go straight to the providers you choose.</p>
+  </description>
+  <launchable type="desktop-id">uk.nordtek.CharacterChat.desktop</launchable>
+  <developer id="uk.nordtek"><name>nordtek</name></developer>
+  <content_rating type="oars-1.1"><content_attribute id="social-chat">intense</content_attribute></content_rating>
+  <releases>
+    <release version="0.1.0" date="2026-10-29"/>
+  </releases>
+</component>

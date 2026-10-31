@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Character Chat
+Name[ja]=キャラクターチャット
+Comment=Chat with your own MMD characters using your LLM API key
+Comment[ja]=自分のMMDキャラクターとLLMでおしゃべり
+Exec=characterchat %u
+Icon=uk.nordtek.CharacterChat
+Terminal=false
+Type=Application
+Categories=Network;Chat;
+Keywords=MMD;PMX;LLM;AI;chat;Notion;
+StartupNotify=true
+MimeType=x-scheme-handler/uk.nordtek.characterchat;

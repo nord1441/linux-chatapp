@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Launcher installed as /app/bin/characterchat inside the Flatpak."""
+import os
+import sys
+
+sys.path.insert(0, os.environ.get("CHARACTERCHAT_PYTHONDIR", "/app/share/characterchat/python"))
+
+from characterchat.ui.app import main  # noqa: E402
+
+sys.exit(main())
