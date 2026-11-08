@@ -102,7 +102,12 @@ class OpenAiCompatClient:
     @staticmethod
     def _message(m):
         if isinstance(m, User):
-            return {"role": "user", "content": m.text}
+            if not m.images:
+                return {"role": "user", "content": m.text}
+            parts = [{"type": "image_url", "image_url": {"url": f"data:{i.mime_type};base64,{i.data_base64}"}} for i in m.images]
+            if m.text:
+                parts.append({"type": "text", "text": m.text})
+            return {"role": "user", "content": parts}
         if isinstance(m, Assistant):
             out = {"role": "assistant", "content": None if (not m.text and m.tool_calls) else m.text}
             if m.tool_calls:

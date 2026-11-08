@@ -1,8 +1,8 @@
 """Chat screen state machine (the Android ChatViewModel). All state is touched on the UI thread; turns, storage and
 memory recording run on worker threads and report back through util.on_main.
 
-Sessions: at start the selected character's latest session continues only within the 30-minute gap; every send
-re-checks the gap (except the first send after an explicit resume). Switching character or "new conversation"
+Sessions: at start the selected character's latest session continues (there is no idle-time gap by default); every
+send re-checks the policy (except the first send after an explicit resume). Switching character or "new conversation"
 starts a new session; switching the LLM keeps it. A turn still running when the session changes finishes in the
 background and is saved to its own session.
 """
@@ -13,17 +13,21 @@ from dataclasses import dataclass, replace
 from ..avatar.controller import AvatarController
 from ..avatar.emotion import NEUTRAL
 from ..llm.registry import provider_label
+from ..llm.types import OTHER, User
 from ..util import CancelToken, Cancelled, Observable, Timer, log, on_main, run_async
 from .engine import ChatEngine
+from .photo_text import placeholder
 from .repository import needs_new_session, now_ms
 
 HISTORY_TURNS = 20
+MAX_PHOTOS = 4
 EMOTION_REVERT_SECONDS = 5.0
 TURN_TIMEOUT_SECONDS = 300
 NO_CHARACTER = "キャラクターが未設定です"
 NO_LLM = "LLMが選択されていません"
 INTERRUPTED = "応答が途中で終了しました"
 SAVE_FAILED = "メッセージを保存できませんでした"
+PHOTOS_MAYBE_UNSUPPORTED = "いまのモデルは画像に対応していないかもしれません"
 REPORT_SUBJECT = "[Character Chat] AIの返事の報告"
 REPORT_RECIPIENT = ""  # developer address for reports; empty = the user picks one
 
@@ -38,6 +42,7 @@ class ChatError:
     kind: str
     message: str
     can_retry: bool
+    photo_hint: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,14 +57,18 @@ class ChatState:
     session_id: int = None
     busy: bool = False
     ready: bool = False
+    draft_photos: tuple = ()
+    branch_message_id: int = None
 
 
 class _Turn:
-    def __init__(self, session_id, character, history, text):
+    def __init__(self, session_id, character, history, text, photos=(), images=()):
         self.session_id = session_id
         self.character = character
         self.history = history
         self.text = text
+        self.photos = tuple(photos)  # NewAttachment rows stored with the user message
+        self.images = tuple(images)  # LlmImage list actually sent (empty = photos go as a text placeholder)
         self.cancel = CancelToken()
 
 
@@ -159,24 +168,117 @@ class ChatController:
     # ---- sending ----------------------------------------------------------------------------------------------
 
     def send(self, text):
+        """Starts a turn. True when it was accepted (the UI may clear its input); False when ignored or failed up front."""
         t = text.strip()
-        if not t or self.state.busy:
-            return
+        photos = self.state.draft_photos
+        if (not t and not photos) or self.state.busy:
+            return False
         ch, sel = self.state.character, self.state.llm
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
         self._retry = None
         if ch is None:
-            return self._fail(None, ChatError(None, NO_CHARACTER, False))
+            self._fail(None, ChatError(None, NO_CHARACTER, False))
+            return False
         if sel is None:
-            return self._fail(None, ChatError(None, NO_LLM, False))
+            self._fail(None, ChatError(None, NO_LLM, False))
+            return False
+        images_allowed = self.photos_supported()
+        if photos and not images_allowed:
+            self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
+            return False
+        branch = None
         try:
-            row = self._ensure_session(ch)
-            history = self.c.chats.to_history(row.id)  # read BEFORE the new user message
-            self.c.chats.append(row.id, "user", t, None, now_ms())
+            if self.state.branch_message_id is not None and self.state.session_id is not None:
+                branch = self.c.chats.branch(self.state.session_id, self.state.branch_message_id, now_ms())
+                row = branch
+            else:
+                row = self._ensure_session(ch)
+            history = self.c.chats.to_history(row.id, images_allowed)  # read BEFORE the new user message
+            self.c.chats.append(row.id, "user", t, None, now_ms(), attachments=photos)
         except Exception:
-            return self._fail(None, ChatError(None, SAVE_FAILED, False))
-        self._run_turn(_Turn(row.id, ch, history, t), sel)
+            if branch is not None:  # nothing of a failed edit may stay behind: the draft and branch mode are kept
+                try:
+                    self.c.chats.delete_local(branch.id)
+                except Exception:
+                    pass
+            self._fail(None, ChatError(None, SAVE_FAILED, False))
+            return False
+        self._set(draft_photos=())  # the files now belong to the stored message
+        if branch is not None:
+            self._skip_gap_once = True
+            self._set(session_id=branch.id, messages=tuple(self.c.chats.messages(branch.id)), branch_message_id=None)
+        images = self.c.chats.load_images(photos) if images_allowed else []
+        self._run_turn(_Turn(row.id, ch, history, t, photos, images), sel)
+        return True
+
+    # ---- photos -----------------------------------------------------------------------------------------------
+
+    def photos_supported(self):
+        sel = self.state.llm
+        if sel is None:
+            return False
+        client = self.c.registry.client(sel[0])
+        return client is not None and bool(client.capabilities.images)
+
+    def add_photos(self, paths, on_done=None):
+        """Imports picked photos into the draft (at most MAX_PHOTOS in all). on_done(added, unreadable, over_limit) runs on
+        the UI thread."""
+        paths = list(paths)
+        room = max(0, MAX_PHOTOS - len(self.state.draft_photos))
+        over_limit = len(paths) > room
+        chosen = paths[:room]
+
+        def work():
+            return [self.c.photos.import_file(p) for p in chosen]
+
+        def done(results):
+            ok = [a for a in results if a is not None]
+            keep = ok[:max(0, MAX_PHOTOS - len(self.state.draft_photos))]  # another pick may have filled the draft meanwhile
+            for a in ok[len(keep):]:
+                self.c.photos.discard(a)
+            self._set(draft_photos=self.state.draft_photos + tuple(keep))
+            if on_done is not None:
+                on_done(len(keep), len(results) - len(ok), over_limit or len(ok) > len(keep))
+
+        run_async(work, done)
+
+    def remove_photo(self, index):
+        photos = list(self.state.draft_photos)
+        if 0 <= index < len(photos):
+            gone = photos.pop(index)
+            self._set(draft_photos=tuple(photos))
+            self.c.photos.discard(gone)
+
+    def begin_branch_edit(self, message_id):
+        """Enters edit-and-branch mode for one of this conversation's user messages; returns its text (None = refused).
+        The draft photos become copies of the message's photos."""
+        s = self.state
+        m = next((x for x in s.messages if x.id == message_id and x.role == "user"), None)
+        if m is None or s.busy or s.session_id is None:
+            return None
+        for a in s.draft_photos:
+            self.c.photos.discard(a)
+        self._set(draft_photos=tuple(self.c.chats.copy_attachments_for_draft(message_id)), branch_message_id=message_id)
+        return m.text
+
+    def cancel_branch_edit(self):
+        if self.state.branch_message_id is None:
+            return
+        for a in self.state.draft_photos:
+            self.c.photos.discard(a)
+        self._set(draft_photos=(), branch_message_id=None)
+
+    def retry_without_photos(self):
+        """Re-runs the failed turn with every photo (history and this turn) replaced by a "[写真N枚]" text placeholder."""
+        turn = self._retry
+        if turn is None or self.state.busy or self.state.session_id != turn.session_id or self.state.llm is None:
+            return
+        self._retry = None
+        self._set(busy=True, error=None, streaming_text="", tool_status=None)
+        self._cancel_revert()
+        history = [User(placeholder(len(m.images), m.text)) if isinstance(m, User) and m.images else m for m in turn.history]
+        self._run_turn(_Turn(turn.session_id, turn.character, history, turn.text, turn.photos, ()), self.state.llm)
 
     def retry(self):
         turn = self._retry
@@ -185,7 +287,7 @@ class ChatController:
         self._retry = None
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
-        self._run_turn(_Turn(turn.session_id, turn.character, turn.history, turn.text), self.state.llm)
+        self._run_turn(_Turn(turn.session_id, turn.character, turn.history, turn.text, turn.photos, turn.images), self.state.llm)
 
     def _ensure_session(self, ch):
         now = now_ms()
@@ -212,7 +314,8 @@ class ChatController:
         def work():
             terminal = None
             try:
-                for ev in engine.send(turn.character, turn.history, turn.text, model, turn.cancel):
+                sent_text = turn.text if (turn.images or not turn.photos) else placeholder(len(turn.photos), turn.text)
+                for ev in engine.send(turn.character, turn.history, sent_text, model, turn.cancel, turn.images):
                     if ev[0] in ("complete", "failed"):
                         terminal = ev
                         break
@@ -259,7 +362,7 @@ class ChatController:
         if row is not None and reply.strip():
             name = turn.character.display_name
             threading.Thread(target=self.c.recorder.on_turn_complete,
-                             args=(row, name, label, turn.text, reply, now), daemon=True).start()
+                             args=(row, name, label, placeholder(len(turn.photos), turn.text), reply, now), daemon=True).start()
         on_main(self._on_complete, turn, row)
 
     def _on_complete(self, turn, row):
@@ -283,7 +386,10 @@ class ChatController:
         self._active = None
         if terminal is not None and terminal[0] == "failed":
             e = terminal[1]
-            self._fail(turn, ChatError(e.kind, e.message or INTERRUPTED, True))
+            if e.kind == OTHER and (turn.images or any(isinstance(m, User) and m.images for m in turn.history)):
+                self._fail(turn, ChatError(e.kind, PHOTOS_MAYBE_UNSUPPORTED, True, photo_hint=True))
+            else:
+                self._fail(turn, ChatError(e.kind, e.message or INTERRUPTED, True))
         else:
             self._fail(turn, ChatError(None, INTERRUPTED, True))
 
@@ -299,6 +405,7 @@ class ChatController:
     # ---- sessions / switching ---------------------------------------------------------------------------------
 
     def _reset_conversation(self):
+        self.cancel_branch_edit()
         self._active = None  # a turn in flight finishes in the background and is saved to its session
         self._neutral_now()
         self._retry = None

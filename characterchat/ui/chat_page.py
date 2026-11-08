@@ -1,6 +1,7 @@
 """Chat screen (layout B): character full-window behind a translucent chat. The history fades out toward the top
 so the face stays visible; scrolling up enters a reading mode (no fade, dark scrim) until back at the bottom."""
 
+import os
 import urllib.parse
 
 import gi
@@ -9,16 +10,20 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
-from gi.repository import Adw, Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
-from ..chat.controller import llm_choice_label  # noqa: E402
+from ..chat.controller import NO_LLM, llm_choice_label  # noqa: E402
+from ..llm.registry import provider_label  # noqa: E402
 from ..llm.types import INVALID_KEY  # noqa: E402
+from .photo_viewer import PhotoViewer  # noqa: E402
 
 # Position (0 = top of the history area, 1 = bottom) -> opacity; the upper part (the face) stays clear.
 FADE_STOPS = [(0.0, 0.0), (0.30, 0.0), (0.42, 0.35), (0.55, 1.0), (1.0, 1.0)]
 SCRIM_ALPHA = 0.55
 READING_ENTER_PX = 24
 READING_EXIT_PX = 6
+THUMB_SIZE = 64
+BRANCH_BANNER = "✎ 分岐して送信（元の会話は残ります）"
 
 
 def _rgba(alpha):
@@ -80,6 +85,10 @@ class ChatPage(Adw.NavigationPage):
         self.reading = False
         self._last_count = -1
         self._rendered_key = None
+        self._rendered_stream = ""
+        self._stream_bubble = None
+        self._stream_label = None
+        self._thumb_key = None
 
         overlay = Gtk.Overlay()
         overlay.set_child(avatar)
@@ -111,15 +120,29 @@ class ChatPage(Adw.NavigationPage):
         self.error_label = Gtk.Label(wrap=True, hexpand=True, xalign=0)
         self.retry_btn = Gtk.Button(label="再試行")
         self.retry_btn.connect("clicked", lambda *_: self.ctl.retry())
+        self.nophoto_btn = Gtk.Button(label="写真なしで送り直す")
+        self.nophoto_btn.connect("clicked", lambda *_: self.ctl.retry_without_photos())
         self.settings_btn = Gtk.Button(label="設定を開く")
         self.settings_btn.connect("clicked", lambda *_: self.win.open_settings())
         close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="エラーを閉じる", css_classes=["flat"])
         close.connect("clicked", lambda *_: self.ctl.dismiss_error())
-        for w in (self.error_label, self.retry_btn, self.settings_btn, close):
+        for w in (self.error_label, self.retry_btn, self.nophoto_btn, self.settings_btn, close):
             self.error_box.append(w)
         root.append(self.error_box)
 
+        self.branch_banner = Gtk.Box(spacing=6, css_classes=["branch-banner"], margin_start=12, margin_end=12, visible=False)
+        self.branch_banner.append(Gtk.Label(label=BRANCH_BANNER, hexpand=True, xalign=0, wrap=True))
+        cancel_branch = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="分岐をやめる", css_classes=["flat"])
+        cancel_branch.connect("clicked", lambda *_: self._cancel_branch())
+        self.branch_banner.append(cancel_branch)
+        root.append(self.branch_banner)
+        self.thumbs = Gtk.Box(spacing=6, css_classes=["thumb-row"], visible=False)
+        root.append(self.thumbs)
+
         input_row = Gtk.Box(spacing=6, css_classes=["input-row"])
+        self.attach_btn = Gtk.Button(icon_name="mail-attachment-symbolic", tooltip_text="写真を添付", css_classes=["flat", "circular"])
+        self.attach_btn.connect("clicked", lambda *_: self._attach())
+        input_row.append(self.attach_btn)
         self.entry = Gtk.Entry(placeholder_text="メッセージ", hexpand=True)
         self.entry.connect("activate", lambda *_: self._send())
         self.send_btn = Gtk.Button(icon_name="mail-send-symbolic", tooltip_text="送信", css_classes=["suggested-action", "circular"])
@@ -205,18 +228,98 @@ class ChatPage(Adw.NavigationPage):
         self.char_label.set_label((s.character.display_name if s.character else "キャラクター") + " ▾")
         self.llm_label.set_label((llm_choice_label(s.llm) if s.llm else "LLM") + " ▾")
         self.llm_btn.set_tooltip_text(llm_choice_label(s.llm) if s.llm else "LLMを切り替える")
-        key = (tuple(m.id for m in s.messages), s.streaming_text)
-        if key != self._rendered_key:
-            self._rendered_key = key
+        self._render_composer(s)
+        ids = tuple(m.id for m in s.messages)
+        if ids != self._rendered_key:
+            self._rendered_key = ids
+            self._rendered_stream = s.streaming_text
             self._rebuild_history(s)
+        elif s.streaming_text != self._rendered_stream:
+            self._rendered_stream = s.streaming_text
+            self._update_streaming(s)  # only the growing reply changes: photo bubbles are not rebuilt per delta
         self.status.set_visible(bool(s.tool_status and s.tool_status.strip()))
         self.status.set_label(s.tool_status or "")
         if s.error is not None:
             self.error_label.set_label(s.error.message)
             self.retry_btn.set_visible(s.error.can_retry)
+            self.nophoto_btn.set_visible(s.error.photo_hint)
             self.settings_btn.set_visible(s.error.kind == INVALID_KEY or s.llm is None or s.character is None)
         self.error_box.set_visible(s.error is not None)
         self.send_btn.set_sensitive(not s.busy)
+
+    def _render_composer(self, s):
+        supported = self.ctl.photos_supported()
+        if supported:
+            self.attach_btn.remove_css_class("dim-label")
+        else:
+            self.attach_btn.add_css_class("dim-label")
+        self.branch_banner.set_visible(s.branch_message_id is not None)
+        key = tuple(a.path for a in s.draft_photos)
+        if key == self._thumb_key:
+            return
+        self._thumb_key = key
+        child = self.thumbs.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.thumbs.remove(child)
+            child = nxt
+        for i, a in enumerate(s.draft_photos):
+            pic = self._picture(a.path, THUMB_SIZE, THUMB_SIZE)
+            ov = Gtk.Overlay()
+            ov.set_child(pic)
+            rm = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="写真を外す", halign=Gtk.Align.END,
+                            valign=Gtk.Align.START, css_classes=["circular", "osd"])
+            rm.connect("clicked", lambda *_a, i=i: self.ctl.remove_photo(i))
+            ov.add_overlay(rm)
+            self.thumbs.append(ov)
+        self.thumbs.set_visible(bool(s.draft_photos))
+
+    def _picture(self, name, w, h):
+        """A cropped, rounded thumbnail of an attachment file; a placeholder icon when the file is gone."""
+        path = self.ctl.c.attachments.full_path(name)
+        if not os.path.isfile(path):
+            return Gtk.Image(icon_name="image-missing-symbolic", pixel_size=min(w, h) // 2, width_request=w, height_request=h,
+                             css_classes=["photo"])
+        pic = Gtk.Picture.new_for_filename(path)
+        pic.set_content_fit(Gtk.ContentFit.COVER)
+        pic.set_can_shrink(True)
+        pic.set_size_request(w, h)
+        pic.set_overflow(Gtk.Overflow.HIDDEN)
+        pic.add_css_class("photo")
+        return pic
+
+    def _attach(self):
+        s = self.ctl.state
+        if s.llm is None:
+            return self.win.toast(NO_LLM)
+        if not self.ctl.photos_supported():
+            return self.win.toast(f"いまのモデル（{provider_label(s.llm[0])}）は画像に対応していません")
+        flt = Gtk.FileFilter()
+        flt.set_name("画像")
+        flt.add_mime_type("image/*")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(flt)
+        dialog = Gtk.FileDialog(title="写真を選ぶ", filters=filters, default_filter=flt)
+        dialog.open_multiple(self.win, None, self._files_chosen)
+
+    def _files_chosen(self, dialog, result):
+        try:
+            files = dialog.open_multiple_finish(result)
+        except GLib.Error:
+            return  # cancelled
+        paths = [f.get_path() for f in (files.get_item(i) for i in range(files.get_n_items())) if f is not None and f.get_path()]
+
+        def done(added, unreadable, over_limit):
+            if unreadable:
+                self.win.toast("この写真は読み込めませんでした")
+            if over_limit:
+                self.win.toast("写真は1回に4枚までです（最初の4枚を使います）")
+
+        self.ctl.add_photos(paths, done)
+
+    def _cancel_branch(self):
+        self.ctl.cancel_branch_edit()
+        self.entry.set_text("")
 
     def _rebuild_history(self, s):
         child = self.list_box.get_first_child()
@@ -225,49 +328,98 @@ class ChatPage(Adw.NavigationPage):
             self.list_box.remove(child)
             child = nxt
         for m in s.messages:
-            self.list_box.append(self._bubble(m.text, m.role == "user", m.id if m.role == "assistant" else None))
-        if s.streaming_text:
-            self.list_box.append(self._bubble(s.streaming_text, False, None))
+            self.list_box.append(self._bubble(m.text, m.role == "user", m))
+        self._stream_bubble = self._stream_label = None
+        self._update_streaming(s)
+
+    def _update_streaming(self, s):
+        if not s.streaming_text:
+            if self._stream_bubble is not None:
+                self.list_box.remove(self._stream_bubble)
+                self._stream_bubble = self._stream_label = None
+        elif self._stream_bubble is None:
+            self._stream_bubble = self._bubble(s.streaming_text, False, None)
+            self._stream_label = self._stream_bubble.get_last_child()
+            self.list_box.append(self._stream_bubble)
+        else:
+            self._stream_label.set_label(s.streaming_text)
         if not self.reading:
             GLib.idle_add(self._scroll_to_bottom)
 
-    def _bubble(self, text, is_user, message_id):
-        label = Gtk.Label(label=text, wrap=True, wrap_mode=2, xalign=0, max_width_chars=48,
-                          css_classes=["bubble", "bubble-user" if is_user else "bubble-assistant"],
-                          halign=Gtk.Align.END if is_user else Gtk.Align.START)
-        if message_id is not None:
+    def _bubble(self, text, is_user, message):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      css_classes=["bubble", "bubble-user" if is_user else "bubble-assistant"],
+                      halign=Gtk.Align.END if is_user else Gtk.Align.START)
+        atts = message.attachments if message is not None else ()
+        if atts:
+            box.append(self._photo_grid(atts))
+        if text or not atts:
+            box.append(Gtk.Label(label=text, wrap=True, wrap_mode=2, xalign=0, max_width_chars=48))
+        if message is not None:
             for gesture in (Gtk.GestureClick(button=3), Gtk.GestureLongPress()):
-                sig = "pressed"
-                gesture.connect(sig, lambda *_a, w=label, mid=message_id, t=text: self._message_menu(w, mid, t))
-                label.add_controller(gesture)
-        return label
+                gesture.connect("pressed", lambda *_a, w=box, m=message: self._message_menu(w, m))
+                box.add_controller(gesture)
+        return box
 
-    def _message_menu(self, widget, message_id, text):
+    def _photo_grid(self, atts):
+        grid = Gtk.Grid(row_spacing=4, column_spacing=4)
+        single = len(atts) == 1
+        for i, a in enumerate(atts):
+            pic = self._picture(a.path, 220 if single else 130, 165 if single else 98)
+            click = Gtk.GestureClick()
+            click.connect("released", lambda *_a, name=a.path: self._open_photo(name))
+            pic.add_controller(click)
+            grid.attach(pic, i % 2, i // 2, 1, 1)
+        return grid
+
+    def _open_photo(self, name):
+        path = self.ctl.c.attachments.full_path(name)
+        if os.path.isfile(path):
+            PhotoViewer(self.win, path).present()
+
+    def _message_menu(self, widget, message):
         pop = Gtk.Popover()
         pop.set_parent(widget)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         copy = Gtk.Button(label="コピー", css_classes=["flat"])
-        report = Gtk.Button(label="報告", css_classes=["flat"])
 
         def do_copy(*_):
             pop.popdown()
-            widget.get_clipboard().set(text)
+            widget.get_clipboard().set(message.text)
             self.win.toast("コピーしました")
 
-        def do_report(*_):
-            pop.popdown()
-            draft = self.ctl.report(message_id)
-            if draft is None:
-                self.win.toast("この返事は報告できません")
-                return
-            to, subject, body = draft
-            uri = f"mailto:{urllib.parse.quote(to)}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
-            Gtk.UriLauncher.new(uri).launch(self.win, None, lambda l, r: self._launched(l, r))
-
         copy.connect("clicked", do_copy)
-        report.connect("clicked", do_report)
         box.append(copy)
-        box.append(report)
+        if message.role == "assistant":
+            report = Gtk.Button(label="報告", css_classes=["flat"])
+
+            def do_report(*_):
+                pop.popdown()
+                draft = self.ctl.report(message.id)
+                if draft is None:
+                    self.win.toast("この返事は報告できません")
+                    return
+                to, subject, body = draft
+                uri = f"mailto:{urllib.parse.quote(to)}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
+                Gtk.UriLauncher.new(uri).launch(self.win, None, lambda l, r: self._launched(l, r))
+
+            report.connect("clicked", do_report)
+            box.append(report)
+        else:
+            branch = Gtk.Button(label="編集して分岐", css_classes=["flat"], sensitive=not self.ctl.state.busy)
+
+            def do_branch(*_):
+                pop.popdown()
+                text = self.ctl.begin_branch_edit(message.id)
+                if text is None:
+                    self.win.toast("いまは分岐できません")
+                    return
+                self.entry.set_text(text)
+                self.entry.grab_focus()
+                self.entry.set_position(-1)
+
+            branch.connect("clicked", do_branch)
+            box.append(branch)
         pop.set_child(box)
         pop.connect("closed", lambda p: GLib.idle_add(p.unparent))
         pop.popup()
@@ -310,7 +462,10 @@ class ChatPage(Adw.NavigationPage):
 
     def _send(self):
         text = self.entry.get_text()
-        if not text.strip() or self.ctl.state.busy:
+        s = self.ctl.state
+        if (not text.strip() and not s.draft_photos) or s.busy:
             return
-        self.entry.set_text("")
-        self.ctl.send(text)
+        if s.draft_photos and s.llm is not None and not self.ctl.photos_supported():
+            return self.win.toast(f"いまのモデル（{provider_label(s.llm[0])}）は画像に対応していません")
+        if self.ctl.send(text):
+            self.entry.set_text("")

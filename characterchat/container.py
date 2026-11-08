@@ -12,6 +12,8 @@ import time
 from . import paths
 from .background import BackgroundManager
 from .character import CharacterAssets, CharacterRepository
+from .chat.attachments import AttachmentFiles
+from .chat.photos import PhotoImporter
 from .chat.repository import ChatRepository
 from .data.db import Database, PendingOpDao
 from .data.settings import SettingsStore
@@ -28,7 +30,7 @@ from .memory.recorder import FlushScheduler, MemoryRecorder
 from .memory.summarizer import Summarizer
 from .memory.tool_call import NotionWriteError, TRANSIENT
 from .memory.writer import has_required_columns
-from .util import log
+from .util import log, run_async
 
 LOGIN_FAILED = "ログインに失敗しました"
 TOOL_LIST_TIMEOUT = 20
@@ -61,7 +63,12 @@ class AppContainer:
         self.db = Database(":memory:" if in_memory else os.path.join(self.data_root, "characterchat.db"))
         self.settings = settings or SettingsStore(None if in_memory else os.path.join(paths.config_dir(), "settings.json"))
         self.characters = CharacterRepository(self.db)
-        self.chats = ChatRepository(self.db)
+        self.attachments = AttachmentFiles(os.path.join(self.data_root, "attachments"))
+        self.chats = ChatRepository(self.db, self.attachments)
+        self.photos = PhotoImporter(self.attachments)
+        # Drop photo files no message owns (a draft abandoned at exit, a failed save); files younger than an hour may still
+        # be a draft being composed, so they stay.
+        run_async(lambda: self.chats.sweep_orphan_attachments(int((time.time() - 3600) * 1000)))
         self.pending = PendingOpDao(self.db)
         self.tokens = TokenStore(secrets)
         self.mcp_servers = McpServerRepository(self.db, secrets, self.tokens)

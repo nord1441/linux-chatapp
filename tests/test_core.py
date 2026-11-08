@@ -1,9 +1,11 @@
 import json
+import tempfile
 import unittest
 
 from characterchat.avatar import emotion as emo
 from characterchat.avatar.suggester import suggest
 from characterchat.character import Character
+from characterchat.chat.attachments import AttachmentFiles
 from characterchat.chat.emotion_tag_stream import EmotionTagStream
 from characterchat.chat.engine import ChatEngine, FALLBACK_REPLY, MAX_TOOL_ROUNDS
 from characterchat.data.db import Database, PendingOpDao
@@ -214,7 +216,7 @@ class GeminiSchemaTest(unittest.TestCase):
 class RecorderTest(unittest.TestCase):
     def test_create_then_append_in_order(self):
         db = Database()
-        chats = ChatRepository(db)
+        chats = ChatRepository(db, AttachmentFiles(tempfile.mkdtemp()))
         pending = PendingOpDao(db)
         s = chats.start_session(1, 1000)
         calls = []

@@ -22,7 +22,7 @@ def _s(v):
 
 
 class GeminiClient:
-    capabilities = Capabilities(streaming=True, tools=True)
+    capabilities = Capabilities(streaming=True, tools=True, images=True)
 
     def __init__(self, api_key, base_url="https://generativelanguage.googleapis.com"):
         self._key = api_key
@@ -151,7 +151,10 @@ class GeminiClient:
 
         for m in messages:
             if isinstance(m, User):
-                add("user", [{"text": m.text}])
+                parts = [{"inline_data": {"mime_type": i.mime_type, "data": i.data_base64}} for i in m.images]
+                if m.text or not parts:
+                    parts.append({"text": m.text})
+                add("user", parts)
             elif isinstance(m, Assistant):
                 parts = [{"text": m.text}] if m.text else []
                 for c in m.tool_calls:

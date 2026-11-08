@@ -11,3 +11,7 @@
 .bubble-assistant { background-color: alpha(@window_bg_color, 0.9); color: @window_fg_color; }
 .persona { min-height: 140px; }
 .topbar windowcontrols button { color: white; }
+.photo { border-radius: 12px; }
+.thumb-row { background-color: alpha(@window_bg_color, 0.85); padding: 8px 12px 0 12px; }
+.branch-banner { background-color: alpha(@accent_bg_color, 0.92); color: @accent_fg_color; border-radius: 12px; padding: 4px 10px; margin-bottom: 4px; }
+.branch-banner button { color: @accent_fg_color; }
