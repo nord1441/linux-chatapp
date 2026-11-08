@@ -1,7 +1,13 @@
+import os
 import tempfile
 import threading
 import time
 import unittest
+
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf  # noqa: E402
 
 from characterchat import util
 from characterchat.avatar import emotion as emo
@@ -9,7 +15,7 @@ from characterchat.character import Character
 from characterchat.chat.controller import ChatController, NO_LLM
 from characterchat.container import AppContainer
 from characterchat.data.secrets import MemorySecretStore
-from characterchat.llm.types import Capabilities, Done, LlmException, NETWORK, TextDelta
+from characterchat.llm.types import Capabilities, Done, LlmException, NETWORK, OTHER, TextDelta, User
 
 
 class FakeLlm:
@@ -101,6 +107,162 @@ class ControllerTest(unittest.TestCase):
         self.assertNotEqual(ctl.state.session_id, first)
         self.assertTrue(ctl.resume_session(first))
         self.assertEqual([m.text for m in ctl.state.messages], ["1", "a"])
+
+
+class RecordingLlm:
+    """Records every request; fails with `error` when any user message carries an image and `fail_on_images` is set."""
+
+    def __init__(self, images=True, reply="ok", errors=()):
+        self.capabilities = Capabilities(True, True, images)
+        self.reply = reply
+        self.errors = list(errors)
+        self.requests = []
+
+    def stream(self, req, cancel=None):
+        self.requests.append(req)
+        if self.errors:
+            raise self.errors.pop(0)
+        return iter([TextDelta(self.reply), Done()])
+
+    def users(self, n=-1):
+        return [m for m in self.requests[n].messages if isinstance(m, User)]
+
+
+class PhotoTurnTest(unittest.TestCase):
+    def setUp(self):
+        util.set_main_dispatcher(None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.c = AppContainer(MemorySecretStore(), data_root=self.tmp.name, in_memory=True)
+        cid = self.c.characters.save(Character(0, "ミク", None, "元気", (), {}))
+        self.c.settings.set_selected_character_id(cid)
+        self.c.settings.set_llm_selection("OPENAI", "m")
+        self.llm = RecordingLlm()
+        self.c.registry.client = lambda p: self.llm
+        self.ctl = ChatController(self.c)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def image(self, name="p.png", w=40, h=20):
+        path = os.path.join(self.tmp.name, name)
+        pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, w, h)
+        pb.fill(0x336699FF)
+        pb.savev(path, "png", [], [])
+        return path
+
+    def add(self, *paths):
+        done = threading.Event()
+        res = []
+        self.ctl.add_photos(paths, lambda *r: (res.append(r), done.set()))
+        self.assertTrue(done.wait(5))
+        return res[0]
+
+    def idle(self):
+        for _ in range(300):
+            if not self.ctl.state.busy:
+                return
+            time.sleep(0.01)
+        self.fail("turn did not finish")
+
+    def test_photo_message_sends_images_and_stores_attachments(self):
+        self.add(self.image())
+        self.ctl.send("これ")
+        self.idle()
+        u = self.llm.users()[-1]
+        self.assertEqual((u.text, len(u.images), u.images[0].mime_type), ("これ", 1, "image/jpeg"))
+        self.assertEqual(len(self.ctl.state.messages[0].attachments), 1)
+        self.assertEqual(self.ctl.state.draft_photos, ())
+
+    def test_photo_only_send_is_allowed(self):
+        self.add(self.image())
+        self.ctl.send("")
+        self.idle()
+        self.assertEqual(self.ctl.state.messages[0].text, "")
+        self.assertEqual(len(self.llm.users()[-1].images), 1)
+
+    def test_empty_text_and_no_photos_is_ignored(self):
+        self.ctl.send("  ")
+        self.assertEqual(self.llm.requests, [])
+        self.assertEqual(self.ctl.state.messages, ())
+
+    def test_add_photos_caps_at_four(self):
+        r = self.add(*[self.image(f"{i}.png") for i in range(6)])
+        self.assertEqual(r, (4, 0, True))
+        self.assertEqual(len(self.ctl.state.draft_photos), 4)
+
+    def test_unreadable_photo_reported(self):
+        bad = os.path.join(self.tmp.name, "t.txt")
+        open(bad, "w").write("x")
+        self.assertEqual(self.add(bad, self.image()), (1, 1, False))
+
+    def test_remove_photo_deletes_file(self):
+        self.add(self.image())
+        name = self.ctl.state.draft_photos[0].path
+        self.ctl.remove_photo(0)
+        self.assertEqual(self.ctl.state.draft_photos, ())
+        self.assertNotIn(name, self.c.attachments.list())
+
+    def test_unsupported_provider_blocks_photo_send(self):
+        self.add(self.image())
+        self.llm.capabilities = Capabilities(True, True, False)
+        self.ctl.send("これ")
+        self.assertEqual(self.llm.requests, [])
+        self.assertEqual(self.ctl.state.error.message, "いまのモデル（OpenAI）は画像に対応していません")
+        self.assertEqual(len(self.ctl.state.draft_photos), 1)
+        self.assertFalse(self.ctl.state.busy)
+
+    def test_old_photos_are_placeholders_in_history(self):
+        for i in range(4):
+            self.add(self.image(f"{i}.png"))
+            self.ctl.send(f"q{i}")
+            self.idle()
+        self.add(self.image("5.png"))
+        self.ctl.send("q4")
+        self.idle()
+        self.assertEqual([len(u.images) for u in self.llm.users()], [0, 0, 1, 1, 1])
+        self.assertEqual(self.llm.users()[0].text, "[写真1枚] q0")
+
+    def test_retry_keeps_same_photos(self):
+        self.llm.errors = [LlmException(NETWORK, "ネットワークエラー: x")]
+        self.add(self.image())
+        self.ctl.send("これ")
+        self.idle()
+        self.assertTrue(self.ctl.state.error.can_retry)
+        self.ctl.retry()
+        self.idle()
+        self.assertEqual(len(self.llm.users()[-1].images), 1)
+        self.assertEqual([m.role for m in self.ctl.state.messages], ["user", "assistant"])
+
+    def test_photo_request_400_offers_retry_without_photos(self):
+        self.llm.errors = [LlmException(OTHER, "サーバーエラー (HTTP 400)")]
+        self.add(self.image())
+        self.ctl.send("これ")
+        self.idle()
+        e = self.ctl.state.error
+        self.assertTrue(e.photo_hint)
+        self.assertEqual(e.message, "いまのモデルは画像に対応していないかもしれません")
+        self.ctl.retry_without_photos()
+        self.idle()
+        self.assertTrue(all(u.images == () for u in self.llm.users()))
+        self.assertEqual(self.llm.users()[-1].text, "[写真1枚] これ")
+        self.assertEqual(len(self.ctl.state.messages[0].attachments), 1)
+        self.assertEqual(self.ctl.state.messages[-1].role, "assistant")
+
+    def test_text_only_400_has_no_photo_hint(self):
+        self.llm.errors = [LlmException(OTHER, "サーバーエラー (HTTP 400)")]
+        self.ctl.send("こんにちは")
+        self.idle()
+        self.assertFalse(self.ctl.state.error.photo_hint)
+
+    def test_memory_receives_photo_placeholder(self):
+        got = threading.Event()
+        seen = []
+        self.c.recorder.on_turn_complete = lambda *a: (seen.append(a), got.set())
+        self.add(self.image())
+        self.ctl.send("これ")
+        self.idle()
+        self.assertTrue(got.wait(5))
+        self.assertEqual(seen[0][3], "[写真1枚] これ")
 
 
 if __name__ == "__main__":

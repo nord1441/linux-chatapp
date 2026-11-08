@@ -13,17 +13,21 @@ from dataclasses import dataclass, replace
 from ..avatar.controller import AvatarController
 from ..avatar.emotion import NEUTRAL
 from ..llm.registry import provider_label
+from ..llm.types import OTHER, User
 from ..util import CancelToken, Cancelled, Observable, Timer, log, on_main, run_async
 from .engine import ChatEngine
+from .photo_text import placeholder
 from .repository import needs_new_session, now_ms
 
 HISTORY_TURNS = 20
+MAX_PHOTOS = 4
 EMOTION_REVERT_SECONDS = 5.0
 TURN_TIMEOUT_SECONDS = 300
 NO_CHARACTER = "キャラクターが未設定です"
 NO_LLM = "LLMが選択されていません"
 INTERRUPTED = "応答が途中で終了しました"
 SAVE_FAILED = "メッセージを保存できませんでした"
+PHOTOS_MAYBE_UNSUPPORTED = "いまのモデルは画像に対応していないかもしれません"
 REPORT_SUBJECT = "[Character Chat] AIの返事の報告"
 REPORT_RECIPIENT = ""  # developer address for reports; empty = the user picks one
 
@@ -38,6 +42,7 @@ class ChatError:
     kind: str
     message: str
     can_retry: bool
+    photo_hint: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,14 +57,17 @@ class ChatState:
     session_id: int = None
     busy: bool = False
     ready: bool = False
+    draft_photos: tuple = ()
 
 
 class _Turn:
-    def __init__(self, session_id, character, history, text):
+    def __init__(self, session_id, character, history, text, photos=(), images=()):
         self.session_id = session_id
         self.character = character
         self.history = history
         self.text = text
+        self.photos = tuple(photos)  # NewAttachment rows stored with the user message
+        self.images = tuple(images)  # LlmImage list actually sent (empty = photos go as a text placeholder)
         self.cancel = CancelToken()
 
 
@@ -160,7 +168,8 @@ class ChatController:
 
     def send(self, text):
         t = text.strip()
-        if not t or self.state.busy:
+        photos = self.state.draft_photos
+        if (not t and not photos) or self.state.busy:
             return
         ch, sel = self.state.character, self.state.llm
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
@@ -170,13 +179,67 @@ class ChatController:
             return self._fail(None, ChatError(None, NO_CHARACTER, False))
         if sel is None:
             return self._fail(None, ChatError(None, NO_LLM, False))
+        images_allowed = self.photos_supported()
+        if photos and not images_allowed:
+            return self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
         try:
             row = self._ensure_session(ch)
-            history = self.c.chats.to_history(row.id)  # read BEFORE the new user message
-            self.c.chats.append(row.id, "user", t, None, now_ms())
+            history = self.c.chats.to_history(row.id, images_allowed)  # read BEFORE the new user message
+            self.c.chats.append(row.id, "user", t, None, now_ms(), attachments=photos)
+            images = self.c.chats.load_images(photos) if images_allowed else []
         except Exception:
             return self._fail(None, ChatError(None, SAVE_FAILED, False))
-        self._run_turn(_Turn(row.id, ch, history, t), sel)
+        self._set(draft_photos=())  # the files now belong to the stored message
+        self._run_turn(_Turn(row.id, ch, history, t, photos, images), sel)
+
+    # ---- photos -----------------------------------------------------------------------------------------------
+
+    def photos_supported(self):
+        sel = self.state.llm
+        if sel is None:
+            return False
+        client = self.c.registry.client(sel[0])
+        return client is not None and bool(client.capabilities.images)
+
+    def add_photos(self, paths, on_done=None):
+        """Imports picked photos into the draft (at most MAX_PHOTOS in all). on_done(added, unreadable, over_limit) runs on
+        the UI thread."""
+        paths = list(paths)
+        room = max(0, MAX_PHOTOS - len(self.state.draft_photos))
+        over_limit = len(paths) > room
+        chosen = paths[:room]
+
+        def work():
+            return [self.c.photos.import_file(p) for p in chosen]
+
+        def done(results):
+            ok = [a for a in results if a is not None]
+            keep = ok[:max(0, MAX_PHOTOS - len(self.state.draft_photos))]  # another pick may have filled the draft meanwhile
+            for a in ok[len(keep):]:
+                self.c.photos.discard(a)
+            self._set(draft_photos=self.state.draft_photos + tuple(keep))
+            if on_done is not None:
+                on_done(len(keep), len(results) - len(ok), over_limit or len(ok) > len(keep))
+
+        run_async(work, done)
+
+    def remove_photo(self, index):
+        photos = list(self.state.draft_photos)
+        if 0 <= index < len(photos):
+            gone = photos.pop(index)
+            self._set(draft_photos=tuple(photos))
+            self.c.photos.discard(gone)
+
+    def retry_without_photos(self):
+        """Re-runs the failed turn with every photo (history and this turn) replaced by a "[写真N枚]" text placeholder."""
+        turn = self._retry
+        if turn is None or self.state.busy or self.state.session_id != turn.session_id or self.state.llm is None:
+            return
+        self._retry = None
+        self._set(busy=True, error=None, streaming_text="", tool_status=None)
+        self._cancel_revert()
+        history = [User(placeholder(len(m.images), m.text)) if isinstance(m, User) and m.images else m for m in turn.history]
+        self._run_turn(_Turn(turn.session_id, turn.character, history, turn.text, turn.photos, ()), self.state.llm)
 
     def retry(self):
         turn = self._retry
@@ -185,7 +248,7 @@ class ChatController:
         self._retry = None
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
-        self._run_turn(_Turn(turn.session_id, turn.character, turn.history, turn.text), self.state.llm)
+        self._run_turn(_Turn(turn.session_id, turn.character, turn.history, turn.text, turn.photos, turn.images), self.state.llm)
 
     def _ensure_session(self, ch):
         now = now_ms()
@@ -212,7 +275,8 @@ class ChatController:
         def work():
             terminal = None
             try:
-                for ev in engine.send(turn.character, turn.history, turn.text, model, turn.cancel):
+                sent_text = turn.text if (turn.images or not turn.photos) else placeholder(len(turn.photos), turn.text)
+                for ev in engine.send(turn.character, turn.history, sent_text, model, turn.cancel, turn.images):
                     if ev[0] in ("complete", "failed"):
                         terminal = ev
                         break
@@ -259,7 +323,7 @@ class ChatController:
         if row is not None and reply.strip():
             name = turn.character.display_name
             threading.Thread(target=self.c.recorder.on_turn_complete,
-                             args=(row, name, label, turn.text, reply, now), daemon=True).start()
+                             args=(row, name, label, placeholder(len(turn.photos), turn.text), reply, now), daemon=True).start()
         on_main(self._on_complete, turn, row)
 
     def _on_complete(self, turn, row):
@@ -283,7 +347,10 @@ class ChatController:
         self._active = None
         if terminal is not None and terminal[0] == "failed":
             e = terminal[1]
-            self._fail(turn, ChatError(e.kind, e.message or INTERRUPTED, True))
+            if turn.images and e.kind == OTHER:
+                self._fail(turn, ChatError(e.kind, PHOTOS_MAYBE_UNSUPPORTED, True, photo_hint=True))
+            else:
+                self._fail(turn, ChatError(e.kind, e.message or INTERRUPTED, True))
         else:
             self._fail(turn, ChatError(None, INTERRUPTED, True))
 

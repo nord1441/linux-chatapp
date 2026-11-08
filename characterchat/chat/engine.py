@@ -62,9 +62,9 @@ class ChatEngine:
         self._history_turns = history_turns
         self._db = notion_database_id
 
-    def send(self, character, history, user_text, model, cancel=None):
+    def send(self, character, history, user_text, model, cancel=None, images=()):
         try:
-            yield from self._send(character, history, user_text, model, cancel)
+            yield from self._send(character, history, user_text, model, cancel, images)
         except Cancelled:
             raise
         except LlmException as e:
@@ -73,13 +73,13 @@ class ChatEngine:
             log("ChatEngine", f"turn failed: {type(e).__name__}")
             yield ("failed", LlmException(OTHER, "予期しないエラー"))
 
-    def _send(self, character, history, user_text, model, cancel):
+    def _send(self, character, history, user_text, model, cancel, images=()):
         llm = self._client()
         if llm is None:
             raise LlmException(INVALID_KEY, "APIキーが設定されていません")
         offered = self._list_tools() if llm.capabilities.tools else []
         system = prompt.system(character, self._db(), tools_available=bool(offered))
-        messages = self._trim(history) + [User(user_text)]
+        messages = self._trim(history) + [User(user_text, tuple(images))]
         turn = _Turn()
         rounds = 0
         empty_after_tools = False
