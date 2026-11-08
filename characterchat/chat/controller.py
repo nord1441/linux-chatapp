@@ -1,8 +1,8 @@
 """Chat screen state machine (the Android ChatViewModel). All state is touched on the UI thread; turns, storage and
 memory recording run on worker threads and report back through util.on_main.
 
-Sessions: at start the selected character's latest session continues only within the 30-minute gap; every send
-re-checks the gap (except the first send after an explicit resume). Switching character or "new conversation"
+Sessions: at start the selected character's latest session continues (there is no idle-time gap by default); every
+send re-checks the policy (except the first send after an explicit resume). Switching character or "new conversation"
 starts a new session; switching the LLM keeps it. A turn still running when the session changes finishes in the
 background and is saved to its own session.
 """

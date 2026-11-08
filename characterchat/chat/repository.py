@@ -6,15 +6,14 @@ from dataclasses import dataclass
 from ..llm.types import Assistant, User
 from ..memory import ids as notion_ids
 
-SESSION_GAP_SECONDS = 30 * 60
-
-
 def now_ms():
     return int(time.time() * 1000)
 
 
-def needs_new_session(last_activity_ms, now):
-    return last_activity_ms is None or (now - last_activity_ms) > SESSION_GAP_SECONDS * 1000
+def needs_new_session(last_activity_ms, now, gap_seconds=None):
+    """A new session starts when there is none, or the idle time exceeds gap_seconds. No gap (the default) never splits
+    by idle time: only "new conversation" or a character switch does."""
+    return last_activity_ms is None or (gap_seconds is not None and (now - last_activity_ms) > gap_seconds * 1000)
 
 
 @dataclass(frozen=True)
