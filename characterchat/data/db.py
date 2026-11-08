@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     notionPageId TEXT,
     title TEXT NOT NULL,
     deletedLocally INTEGER NOT NULL DEFAULT 0,
-    notionDatabaseId TEXT
+    notionDatabaseId TEXT,
+    branchedFromSessionId INTEGER,
+    branchedFromMessageId INTEGER
 );
 CREATE INDEX IF NOT EXISTS index_sessions_characterId ON sessions(characterId);
 CREATE INDEX IF NOT EXISTS index_sessions_lastActivityAt ON sessions(lastActivityAt);
@@ -41,6 +43,16 @@ CREATE TABLE IF NOT EXISTS messages (
     llmLabel TEXT
 );
 CREATE INDEX IF NOT EXISTS index_messages_session ON messages(sessionId, createdAt, id);
+CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    messageId INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    mimeType TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS index_attachments_message ON attachments(messageId);
 CREATE TABLE IF NOT EXISTS mcp_servers (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -75,6 +87,14 @@ class Database:
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            self._upgrade()
+
+    def _upgrade(self):
+        """Adds columns introduced after a database was created (CREATE TABLE IF NOT EXISTS leaves old tables as they are)."""
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        for col in ("branchedFromSessionId", "branchedFromMessageId"):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} INTEGER")
 
     def query(self, sql, args=()):
         with self._lock:
