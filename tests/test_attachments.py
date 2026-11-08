@@ -104,5 +104,25 @@ class AttachmentFilesTest(AttachmentTestBase):
         self.assertEqual(self.files.read(name), b"abc")
 
 
+class ContainerSweepTest(unittest.TestCase):
+    def test_container_sweeps_orphans_on_start(self):
+        from characterchat.container import AppContainer
+        from characterchat.data.secrets import MemorySecretStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "attachments")
+            os.makedirs(root)
+            for name in ("old.jpg", "fresh.jpg"):
+                open(os.path.join(root, name), "wb").write(b"x")
+            old = time.time() - 7200
+            os.utime(os.path.join(root, "old.jpg"), (old, old))
+            AppContainer(MemorySecretStore(), data_root=tmp, in_memory=True)
+            for _ in range(200):
+                if not os.path.exists(os.path.join(root, "old.jpg")):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(sorted(os.listdir(root)), ["fresh.jpg"])
+
+
 if __name__ == "__main__":
     unittest.main()
