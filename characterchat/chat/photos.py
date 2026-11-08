@@ -24,6 +24,14 @@ def target_size(width, height, max_long=MAX_LONG_SIDE):
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
+def _flatten_on_white(pixbuf):
+    w, h = pixbuf.get_width(), pixbuf.get_height()
+    dest = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, w, h)
+    dest.fill(0xFFFFFFFF)
+    pixbuf.composite(dest, 0, 0, w, h, 0, 0, 1, 1, GdkPixbuf.InterpType.NEAREST, 255)
+    return dest
+
+
 class PhotoImporter:
     def __init__(self, files):
         self.files = files
@@ -41,8 +49,7 @@ class PhotoImporter:
             name = uuid.uuid4().hex + ".jpg"
             out = self.files.full_path(name)
             if pixbuf.get_has_alpha():
-                pixbuf = pixbuf.composite_color_simple(pixbuf.get_width(), pixbuf.get_height(), GdkPixbuf.InterpType.NEAREST,
-                                                       255, 1, 0xFFFFFFFF, 0xFFFFFFFF)
+                pixbuf = _flatten_on_white(pixbuf)  # JPEG has no alpha channel
             pixbuf.savev(out, "jpeg", ["quality"], [JPEG_QUALITY])
             return NewAttachment(name, "image/jpeg", pixbuf.get_width(), pixbuf.get_height())
         except Exception as e:  # noqa: BLE001 - one unreadable photo must not break the chat
