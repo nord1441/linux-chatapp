@@ -15,11 +15,19 @@ class ToolDef:
 class Capabilities:
     streaming: bool
     tools: bool
+    images: bool = False
+
+
+@dataclass(frozen=True)
+class LlmImage:
+    mime_type: str
+    data_base64: str
 
 
 @dataclass(frozen=True)
 class User:
     text: str
+    images: tuple = ()
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,7 @@ MAX_ERROR_MESSAGE = 300
 
 
 class AnthropicClient:
-    capabilities = Capabilities(streaming=True, tools=True)
+    capabilities = Capabilities(streaming=True, tools=True, images=True)
 
     def __init__(self, api_key, base_url="https://api.anthropic.com"):
         self._key = api_key
@@ -111,7 +111,11 @@ class AnthropicClient:
 
         for m in messages:
             if isinstance(m, User):
-                add("user", [{"type": "text", "text": m.text}])
+                blocks = [{"type": "image", "source": {"type": "base64", "media_type": i.mime_type, "data": i.data_base64}}
+                          for i in m.images]
+                if m.text or not blocks:
+                    blocks.append({"type": "text", "text": m.text})
+                add("user", blocks)
             elif isinstance(m, Assistant):
                 blocks = [{"type": "text", "text": m.text}] if m.text else []
                 blocks += [{"type": "tool_use", "id": c.id, "name": c.name, "input": parse_object(c.args_json)} for c in m.tool_calls]

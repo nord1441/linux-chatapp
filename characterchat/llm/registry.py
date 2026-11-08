@@ -10,7 +10,7 @@ from .types import Capabilities, LlmException, OTHER
 PROVIDERS = ("OPENAI", "SAKANA", "ANTHROPIC", "GEMINI")
 
 # Sakana: verified on a device (sakana-namazu and fugu): streaming and tool calls both work.
-SAKANA_CAPABILITIES = Capabilities(streaming=True, tools=True)
+SAKANA_CAPABILITIES = Capabilities(streaming=True, tools=True, images=True)
 
 
 def provider_label(p):
@@ -31,7 +31,7 @@ class ProviderRegistry:
         if not key or not key.strip():
             return None
         if provider == "OPENAI":
-            return OpenAiCompatClient("https://api.openai.com", key, Capabilities(streaming=True, tools=True))
+            return OpenAiCompatClient("https://api.openai.com", key, Capabilities(streaming=True, tools=True, images=True))
         if provider == "SAKANA":
             return OpenAiCompatClient("https://api.sakana.ai", key, SAKANA_CAPABILITIES)
         if provider == "ANTHROPIC":
