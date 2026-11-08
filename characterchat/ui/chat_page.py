@@ -85,6 +85,9 @@ class ChatPage(Adw.NavigationPage):
         self.reading = False
         self._last_count = -1
         self._rendered_key = None
+        self._rendered_stream = ""
+        self._stream_bubble = None
+        self._stream_label = None
         self._thumb_key = None
 
         overlay = Gtk.Overlay()
@@ -226,10 +229,14 @@ class ChatPage(Adw.NavigationPage):
         self.llm_label.set_label((llm_choice_label(s.llm) if s.llm else "LLM") + " ▾")
         self.llm_btn.set_tooltip_text(llm_choice_label(s.llm) if s.llm else "LLMを切り替える")
         self._render_composer(s)
-        key = (tuple(m.id for m in s.messages), s.streaming_text)
-        if key != self._rendered_key:
-            self._rendered_key = key
+        ids = tuple(m.id for m in s.messages)
+        if ids != self._rendered_key:
+            self._rendered_key = ids
+            self._rendered_stream = s.streaming_text
             self._rebuild_history(s)
+        elif s.streaming_text != self._rendered_stream:
+            self._rendered_stream = s.streaming_text
+            self._update_streaming(s)  # only the growing reply changes: photo bubbles are not rebuilt per delta
         self.status.set_visible(bool(s.tool_status and s.tool_status.strip()))
         self.status.set_label(s.tool_status or "")
         if s.error is not None:
@@ -322,8 +329,20 @@ class ChatPage(Adw.NavigationPage):
             child = nxt
         for m in s.messages:
             self.list_box.append(self._bubble(m.text, m.role == "user", m))
-        if s.streaming_text:
-            self.list_box.append(self._bubble(s.streaming_text, False, None))
+        self._stream_bubble = self._stream_label = None
+        self._update_streaming(s)
+
+    def _update_streaming(self, s):
+        if not s.streaming_text:
+            if self._stream_bubble is not None:
+                self.list_box.remove(self._stream_bubble)
+                self._stream_bubble = self._stream_label = None
+        elif self._stream_bubble is None:
+            self._stream_bubble = self._bubble(s.streaming_text, False, None)
+            self._stream_label = self._stream_bubble.get_last_child()
+            self.list_box.append(self._stream_bubble)
+        else:
+            self._stream_label.set_label(s.streaming_text)
         if not self.reading:
             GLib.idle_add(self._scroll_to_bottom)
 
@@ -448,5 +467,5 @@ class ChatPage(Adw.NavigationPage):
             return
         if s.draft_photos and s.llm is not None and not self.ctl.photos_supported():
             return self.win.toast(f"いまのモデル（{provider_label(s.llm[0])}）は画像に対応していません")
-        self.entry.set_text("")
-        self.ctl.send(text)
+        if self.ctl.send(text):
+            self.entry.set_text("")

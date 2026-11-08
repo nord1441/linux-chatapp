@@ -317,6 +317,47 @@ class PhotoTurnTest(unittest.TestCase):
         self.assertIsNone(self.ctl.state.branch_message_id)
         self.assertEqual(self.ctl.state.draft_photos, ())
 
+    # ---- review fixes -----------------------------------------------------------------------------------------
+
+    def test_send_reports_whether_it_was_accepted(self):
+        self.assertFalse(self.ctl.send("  "))
+        self.assertTrue(self.ctl.send("こんにちは"))
+        self.idle()
+        self.ctl._set(llm=None)
+        self.assertFalse(self.ctl.send("もう一度"))  # no LLM: the UI must keep the typed text
+
+    def test_failed_branch_send_leaves_state_untouched(self):
+        sid, msgs = self.converse()
+        self.ctl.begin_branch_edit(msgs[2].id)
+        photos = self.ctl.state.draft_photos
+        real = self.c.chats.append
+
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+
+        self.c.chats.append = boom
+        try:
+            self.assertFalse(self.ctl.send("直した"))
+        finally:
+            self.c.chats.append = real
+        s = self.ctl.state
+        self.assertEqual((s.session_id, s.branch_message_id, s.draft_photos), (sid, msgs[2].id, photos))
+        self.assertEqual([x.id for x in self.c.chats.sessions()], [sid])  # the half-made branch is gone
+        self.assertEqual([m.text for m in s.messages], ["u1", "ok", "u2", "ok"])
+
+    def test_history_photos_alone_offer_retry_without_photos(self):
+        self.add(self.image())
+        self.ctl.send("これ")
+        self.idle()
+        self.llm.errors = [LlmException(OTHER, "サーバーエラー (HTTP 400)")]
+        self.ctl.send("で、どう思う？")  # text only, but the last turns still carry a photo
+        self.idle()
+        self.assertTrue(self.ctl.state.error.photo_hint)
+        self.ctl.retry_without_photos()
+        self.idle()
+        self.assertTrue(all(u.images == () for u in self.llm.users()))
+        self.assertEqual(self.ctl.state.messages[-1].role, "assistant")
+
 
 if __name__ == "__main__":
     unittest.main()

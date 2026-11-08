@@ -168,34 +168,49 @@ class ChatController:
     # ---- sending ----------------------------------------------------------------------------------------------
 
     def send(self, text):
+        """Starts a turn. True when it was accepted (the UI may clear its input); False when ignored or failed up front."""
         t = text.strip()
         photos = self.state.draft_photos
         if (not t and not photos) or self.state.busy:
-            return
+            return False
         ch, sel = self.state.character, self.state.llm
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
         self._retry = None
         if ch is None:
-            return self._fail(None, ChatError(None, NO_CHARACTER, False))
+            self._fail(None, ChatError(None, NO_CHARACTER, False))
+            return False
         if sel is None:
-            return self._fail(None, ChatError(None, NO_LLM, False))
+            self._fail(None, ChatError(None, NO_LLM, False))
+            return False
         images_allowed = self.photos_supported()
         if photos and not images_allowed:
-            return self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
+            self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
+            return False
+        branch = None
         try:
             if self.state.branch_message_id is not None and self.state.session_id is not None:
                 branch = self.c.chats.branch(self.state.session_id, self.state.branch_message_id, now_ms())
-                self._skip_gap_once = True
-                self._set(session_id=branch.id, messages=tuple(self.c.chats.messages(branch.id)), branch_message_id=None)
-            row = self._ensure_session(ch)
+                row = branch
+            else:
+                row = self._ensure_session(ch)
             history = self.c.chats.to_history(row.id, images_allowed)  # read BEFORE the new user message
             self.c.chats.append(row.id, "user", t, None, now_ms(), attachments=photos)
-            images = self.c.chats.load_images(photos) if images_allowed else []
         except Exception:
-            return self._fail(None, ChatError(None, SAVE_FAILED, False))
+            if branch is not None:  # nothing of a failed edit may stay behind: the draft and branch mode are kept
+                try:
+                    self.c.chats.delete_local(branch.id)
+                except Exception:
+                    pass
+            self._fail(None, ChatError(None, SAVE_FAILED, False))
+            return False
         self._set(draft_photos=())  # the files now belong to the stored message
+        if branch is not None:
+            self._skip_gap_once = True
+            self._set(session_id=branch.id, messages=tuple(self.c.chats.messages(branch.id)), branch_message_id=None)
+        images = self.c.chats.load_images(photos) if images_allowed else []
         self._run_turn(_Turn(row.id, ch, history, t, photos, images), sel)
+        return True
 
     # ---- photos -----------------------------------------------------------------------------------------------
 
@@ -371,7 +386,7 @@ class ChatController:
         self._active = None
         if terminal is not None and terminal[0] == "failed":
             e = terminal[1]
-            if turn.images and e.kind == OTHER:
+            if e.kind == OTHER and (turn.images or any(isinstance(m, User) and m.images for m in turn.history)):
                 self._fail(turn, ChatError(e.kind, PHOTOS_MAYBE_UNSUPPORTED, True, photo_hint=True))
             else:
                 self._fail(turn, ChatError(e.kind, e.message or INTERRUPTED, True))
