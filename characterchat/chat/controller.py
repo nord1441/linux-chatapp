@@ -58,6 +58,7 @@ class ChatState:
     busy: bool = False
     ready: bool = False
     draft_photos: tuple = ()
+    branch_message_id: int = None
 
 
 class _Turn:
@@ -183,6 +184,10 @@ class ChatController:
         if photos and not images_allowed:
             return self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
         try:
+            if self.state.branch_message_id is not None and self.state.session_id is not None:
+                branch = self.c.chats.branch(self.state.session_id, self.state.branch_message_id, now_ms())
+                self._skip_gap_once = True
+                self._set(session_id=branch.id, messages=tuple(self.c.chats.messages(branch.id)), branch_message_id=None)
             row = self._ensure_session(ch)
             history = self.c.chats.to_history(row.id, images_allowed)  # read BEFORE the new user message
             self.c.chats.append(row.id, "user", t, None, now_ms(), attachments=photos)
@@ -229,6 +234,25 @@ class ChatController:
             gone = photos.pop(index)
             self._set(draft_photos=tuple(photos))
             self.c.photos.discard(gone)
+
+    def begin_branch_edit(self, message_id):
+        """Enters edit-and-branch mode for one of this conversation's user messages; returns its text (None = refused).
+        The draft photos become copies of the message's photos."""
+        s = self.state
+        m = next((x for x in s.messages if x.id == message_id and x.role == "user"), None)
+        if m is None or s.busy or s.session_id is None:
+            return None
+        for a in s.draft_photos:
+            self.c.photos.discard(a)
+        self._set(draft_photos=tuple(self.c.chats.copy_attachments_for_draft(message_id)), branch_message_id=message_id)
+        return m.text
+
+    def cancel_branch_edit(self):
+        if self.state.branch_message_id is None:
+            return
+        for a in self.state.draft_photos:
+            self.c.photos.discard(a)
+        self._set(draft_photos=(), branch_message_id=None)
 
     def retry_without_photos(self):
         """Re-runs the failed turn with every photo (history and this turn) replaced by a "[写真N枚]" text placeholder."""
@@ -366,6 +390,7 @@ class ChatController:
     # ---- sessions / switching ---------------------------------------------------------------------------------
 
     def _reset_conversation(self):
+        self.cancel_branch_edit()
         self._active = None  # a turn in flight finishes in the background and is saved to its session
         self._neutral_now()
         self._retry = None

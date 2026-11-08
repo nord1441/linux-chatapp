@@ -99,6 +99,65 @@ class ChatRepository:
                 except (OSError, ValueError):
                     pass
 
+    def branch(self, source_session_id, at_message_id, now):
+        """A new session holding the messages of the source before at_message_id (a user message of it): same character
+        and title, photos copied to NEW files so deleting either conversation never removes the other's. A user message
+        whose photos all failed to copy keeps a "[写真N枚]" text. ValueError for an unknown/deleted source or a message
+        that is not a user message of it. The source is never modified."""
+        source = self.live_session(source_session_id)
+        if source is None:
+            raise ValueError(f"No such session {source_session_id}")
+        msgs = self.messages(source_session_id)
+        idx = next((i for i, m in enumerate(msgs) if m.id == at_message_id), -1)
+        if idx < 0 or msgs[idx].role != "user":
+            raise ValueError(f"Not a user message of the session: {at_message_id}")
+        copied = []
+        committed = False
+        try:
+            rows = []
+            for m in msgs[:idx]:
+                atts = []
+                for a in m.attachments:
+                    try:
+                        name = self.files.copy(a.path)  # a photo whose file is gone is dropped, the rest of the turn is kept
+                    except (OSError, ValueError):
+                        continue
+                    copied.append(name)
+                    atts.append(NewAttachment(name, a.mime_type, a.width, a.height))
+                text = placeholder(len(m.attachments), m.text) if (m.attachments and not atts) else m.text
+                rows.append((m, text, atts))
+
+            def tx(db):
+                sid = db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, "
+                                 "branchedFromSessionId, branchedFromMessageId) VALUES (?,?,?,NULL,?,?,?)",
+                                 (source.character_id, now, now, source.title, source_session_id, at_message_id)).lastrowid
+                for m, text, atts in rows:
+                    mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel) VALUES (?,?,?,?,?,?)",
+                                     (sid, m.role, text, m.emotion, m.created_at, m.llm_label)).lastrowid
+                    for i, a in enumerate(atts):
+                        db.execute("INSERT INTO attachments (messageId, ordinal, path, mimeType, width, height) VALUES (?,?,?,?,?,?)",
+                                   (mid, i, a.path, a.mime_type, a.width, a.height))
+                return sid
+
+            sid = self.db.transaction(tx, tables=("sessions", "messages"))
+            committed = True
+            return self.get(sid)
+        finally:
+            if not committed:
+                for name in copied:
+                    self.files.delete(name)
+
+    def copy_attachments_for_draft(self, message_id):
+        """Duplicates the photos of a message into new files for an edit draft; files that are gone are skipped."""
+        out = []
+        for a in self.db.query("SELECT * FROM attachments WHERE messageId = ? ORDER BY ordinal", (message_id,)):
+            try:
+                name = self.files.copy(a["path"])
+            except (OSError, ValueError):
+                continue
+            out.append(NewAttachment(name, a["mimeType"], a["width"], a["height"]))
+        return out
+
     def has_notion_page_in(self, page_id, database_id):
         p, d = notion_ids.normalize(page_id), notion_ids.normalize(database_id)
         if p is None or d is None:

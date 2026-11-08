@@ -264,6 +264,59 @@ class PhotoTurnTest(unittest.TestCase):
         self.assertTrue(got.wait(5))
         self.assertEqual(seen[0][3], "[写真1枚] これ")
 
+    # ---- edit and branch --------------------------------------------------------------------------------------
+
+    def converse(self):
+        self.add(self.image())
+        self.ctl.send("u1")
+        self.idle()
+        self.ctl.send("u2")
+        self.idle()
+        return self.ctl.state.session_id, list(self.ctl.state.messages)
+
+    def test_branch_edit_flow(self):
+        sid, msgs = self.converse()
+        u2 = msgs[2]
+        self.assertEqual(self.ctl.begin_branch_edit(u2.id), "u2")
+        self.assertEqual(self.ctl.state.branch_message_id, u2.id)
+        self.ctl.send("直した")
+        self.idle()
+        self.assertNotEqual(self.ctl.state.session_id, sid)
+        self.assertEqual([m.text for m in self.ctl.state.messages], ["u1", "ok", "直した", "ok"])
+        self.assertEqual(len(self.ctl.state.messages[0].attachments), 1)
+        self.assertEqual([m.text for m in self.c.chats.messages(sid)], ["u1", "ok", "u2", "ok"])
+        self.assertIsNone(self.ctl.state.branch_message_id)
+        self.assertEqual(self.c.chats.get(self.ctl.state.session_id).branched_from_session_id, sid)
+
+    def test_begin_branch_edit_copies_original_photos_into_draft(self):
+        sid, msgs = self.converse()
+        self.assertEqual(self.ctl.begin_branch_edit(msgs[0].id), "u1")
+        self.assertEqual(len(self.ctl.state.draft_photos), 1)
+        self.assertNotEqual(self.ctl.state.draft_photos[0].path, msgs[0].attachments[0].path)
+
+    def test_cancel_branch_edit_discards_draft_files(self):
+        sid, msgs = self.converse()
+        before = set(self.c.attachments.list())
+        self.ctl.begin_branch_edit(msgs[0].id)
+        self.assertEqual(len(self.c.attachments.list()), len(before) + 1)
+        self.ctl.cancel_branch_edit()
+        self.assertEqual(set(self.c.attachments.list()), before)
+        self.assertEqual((self.ctl.state.draft_photos, self.ctl.state.branch_message_id), ((), None))
+
+    def test_begin_branch_edit_refuses_assistant_unknown_and_busy(self):
+        sid, msgs = self.converse()
+        self.assertIsNone(self.ctl.begin_branch_edit(msgs[1].id))
+        self.assertIsNone(self.ctl.begin_branch_edit(99999))
+        self.ctl._set(busy=True)
+        self.assertIsNone(self.ctl.begin_branch_edit(msgs[0].id))
+
+    def test_new_conversation_drops_branch_edit(self):
+        sid, msgs = self.converse()
+        self.ctl.begin_branch_edit(msgs[0].id)
+        self.ctl.new_conversation()
+        self.assertIsNone(self.ctl.state.branch_message_id)
+        self.assertEqual(self.ctl.state.draft_photos, ())
+
 
 if __name__ == "__main__":
     unittest.main()
