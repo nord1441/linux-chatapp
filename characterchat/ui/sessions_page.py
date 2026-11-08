@@ -38,7 +38,7 @@ class SessionsPage:
         group = Adw.PreferencesGroup(title="会話の履歴")
         for s in sessions:
             name = chars.get(s.character_id)
-            row = Adw.ActionRow(title=s.title or "（無題）", activatable=True,
+            row = Adw.ActionRow(title=(s.title or "（無題）") + ("（分岐）" if s.branched_from_session_id else ""), activatable=True,
                                 subtitle=f"{name or '（削除されたキャラクター）'}\n開始 {_fmt(s.started_at)} ・ 最終 {_fmt(s.last_activity_at)}")
             if s.id == self.ctl.state.session_id:
                 row.add_suffix(label("表示中の会話", "accent", wrap=False))
