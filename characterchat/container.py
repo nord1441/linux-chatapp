@@ -13,6 +13,7 @@ from . import paths
 from .background import BackgroundManager
 from .character import CharacterAssets, CharacterRepository
 from .chat.attachments import AttachmentFiles
+from .chat.photos import PhotoImporter
 from .chat.repository import ChatRepository
 from .data.db import Database, PendingOpDao
 from .data.settings import SettingsStore
@@ -64,6 +65,7 @@ class AppContainer:
         self.characters = CharacterRepository(self.db)
         self.attachments = AttachmentFiles(os.path.join(self.data_root, "attachments"))
         self.chats = ChatRepository(self.db, self.attachments)
+        self.photos = PhotoImporter(self.attachments)
         self.pending = PendingOpDao(self.db)
         self.tokens = TokenStore(secrets)
         self.mcp_servers = McpServerRepository(self.db, secrets, self.tokens)
