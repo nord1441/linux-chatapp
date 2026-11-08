@@ -12,6 +12,7 @@ import time
 from . import paths
 from .background import BackgroundManager
 from .character import CharacterAssets, CharacterRepository
+from .chat.attachments import AttachmentFiles
 from .chat.repository import ChatRepository
 from .data.db import Database, PendingOpDao
 from .data.settings import SettingsStore
@@ -61,7 +62,8 @@ class AppContainer:
         self.db = Database(":memory:" if in_memory else os.path.join(self.data_root, "characterchat.db"))
         self.settings = settings or SettingsStore(None if in_memory else os.path.join(paths.config_dir(), "settings.json"))
         self.characters = CharacterRepository(self.db)
-        self.chats = ChatRepository(self.db)
+        self.attachments = AttachmentFiles(os.path.join(self.data_root, "attachments"))
+        self.chats = ChatRepository(self.db, self.attachments)
         self.pending = PendingOpDao(self.db)
         self.tokens = TokenStore(secrets)
         self.mcp_servers = McpServerRepository(self.db, secrets, self.tokens)
