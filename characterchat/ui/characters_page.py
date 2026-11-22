@@ -10,6 +10,7 @@ from ..avatar import emotion as emo
 from ..avatar.pmx_morph_names import read_cached
 from ..avatar.suggester import suggest
 from ..util import on_main, run_async
+from . import card_ui
 from .common import button, clear, confirm, label, vbox
 
 IMPORT_ERRORS = {ch.NO_PMX: "PMXファイルが見つかりません", ch.INVALID_PATH: "フォルダの構造が不正です",
@@ -40,8 +41,12 @@ class CharacterListPage:
 
     def refresh(self):
         clear(self.box)
-        self.box.append(button("新しいキャラクター", lambda: self.win.push(CharacterEditor(self.win, self.c, None).page),
-                               "suggested-action", halign=Gtk.Align.START))
+        top = Gtk.Box(spacing=8)
+        top.append(button("新しいキャラクター", lambda: self.win.push(CharacterEditor(self.win, self.c, None).page),
+                          "suggested-action", halign=Gtk.Align.START))
+        top.append(button("カードを取り込む", lambda: card_ui.import_flow(self.win, self.c, self.refresh), halign=Gtk.Align.START,
+                          tooltip_text="書き出したキャラクターカード（PNG）から新しいキャラクターを追加します"))
+        self.box.append(top)
         chars = self.c.characters.all()
         if not chars:
             self.box.append(label("キャラクターがいません。「新しいキャラクター」から作成できます。", "dim-label"))
@@ -209,6 +214,20 @@ class CharacterEditor:
         reset.add_suffix(button("初期値に戻す", lambda: self._edit(True, x=0.0, y=0.0, scale=1.0, rot_y_deg=0.0), valign=Gtk.Align.CENTER))
         g.add(reset)
         self.box.append(g)
+
+        # card export (what is in the form now, saved or not)
+        g = Adw.PreferencesGroup(title="キャラクターカード",
+                                 description="このキャラクターを1枚のPNGに書き出します。モデル・モーションも入ります（APIキー・会話・背景は入りません）。")
+        row = Adw.ActionRow()
+        row.add_suffix(button("カードを書き出す", self._export_card, valign=Gtk.Align.CENTER, sensitive=not self.busy))
+        g.add(row)
+        self.box.append(g)
+
+    def _export_card(self):
+        d = self.draft
+        name = ch.sanitize_line(d.display_name, ch.NAME_MAX).strip()
+        card_ui.export_flow(self.win, self.c, replace(d, display_name=name or "キャラクター",
+                                                      persona=ch.sanitize_persona(d.persona)))
 
     def _emotion_row(self, e):
         action = self.draft.emotion_map.get(e) or emo.EmotionAction(())
