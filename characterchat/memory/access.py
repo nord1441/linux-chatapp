@@ -54,6 +54,7 @@ class FetchParentResolver:
 class NotionAccess:
     def __init__(self, raw_hub, server_id, database_id, chats, info_store):
         self._db = database_id
+        self.raw_hub = raw_hub
         self.parent_resolver = FetchParentResolver(raw_hub, f"{server_id}__")
         self.info_provider = NotionDatabaseInfoProvider(raw_hub, server_id, info_store, current_database_id=database_id)
         self.policy = NotionScopePolicy(

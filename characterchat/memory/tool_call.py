@@ -22,8 +22,8 @@ class NotionWriteError(Exception):
         self.message = message
 
 
-def call(host, name, args_json, timeout=60):
-    """Result text, or raises [NotionWriteError] (messages short and secret-free)."""
+def call(host, name, args_json, timeout=60, quiet=False):
+    """Result text, or raises [NotionWriteError] (messages short and secret-free). quiet: do not log the error text."""
     fut = _pool.submit(host.call, name, args_json)
     try:
         result = fut.result(timeout=timeout)
@@ -34,7 +34,8 @@ def call(host, name, args_json, timeout=60):
     except Exception as e:
         raise NotionWriteError(TRANSIENT, f"通信に失敗しました（{type(e).__name__}）") from None
     if result.is_error:
-        log("NotionToolCall", f"{name} failed: {result.content[:300]}")
+        if not quiet:
+            log("NotionToolCall", f"{name} failed: {result.content[:300]}")
         raise failure_of(result.content, result.denial)
     return result.content
 
