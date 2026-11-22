@@ -13,7 +13,7 @@ from ..memory.backup.writer import BackupError
 from ..memory.tool_call import TRANSIENT
 from ..util import on_main, run_async
 from . import backup_logic as bl
-from .common import button, clear, label, page, vbox
+from .common import button, clear, page, vbox
 
 SWITCH_OFF_HINT = "先に下でバックアップ用データベースを保存して確認してください"
 PULL_INFO = "他の端末で進んだ会話を、アプリを開いている間は約20秒おき、閉じている間は約15分おきに確認して取り込みます。"
@@ -117,6 +117,8 @@ class BackupPage:
         self.refresh()
 
     def _submit(self):
+        if self.status == "CHECKING":  # also the entry-activated path: one check at a time
+            return
         raw = self.db_entry.get_text()
         ok, msg = bl.validate_backup_database(raw, self._memory_ids())
         if not ok:
@@ -139,20 +141,25 @@ class BackupPage:
         self._set_status("CHECKING")
 
         def work():
-            previous = self.c.settings.backup_database_id()
-            if save:
-                self.c.settings.set_backup_database_id(db)
-            status = "READY"
             try:
                 w = self.c.current_backup_writer()
                 if w is None:
                     raise BackupError(TRANSIENT, "")
-                w.ensure_database_properties(db)  # also refuses the memory database / shared data sources
+                if save:
+                    # BEFORE anything is saved: never a database that is / shares ids with the memory database
+                    # (fail closed: an unreadable candidate or memory database saves nothing)
+                    if w.shares_data_with_memory(db):
+                        return "SAME_AS_MEMORY"
+                    if token != self._token:
+                        return "NONE"  # a newer check owns the setting now
+                    self.c.settings.set_backup_database_id(db)
+                    w = self.c.current_backup_writer()  # rebuilt for the new id
+                    if w is None:
+                        raise BackupError(TRANSIENT, "")
+                w.ensure_database_properties(db)
             except Exception as e:  # noqa: BLE001 - only the category is kept
-                status = bl.status_of_error(e)
-            if save and status == "SAME_AS_MEMORY":
-                self.c.settings.set_backup_database_id(previous)  # nothing is kept
-            return status
+                return bl.status_of_error(e)
+            return "READY"
 
         def done(status):
             if token != self._token:

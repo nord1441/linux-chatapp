@@ -24,7 +24,7 @@ class ValidateTest(unittest.TestCase):
             self.assertEqual(msg, bl.DB_INPUT_ERROR)
 
     def test_rejects_the_memory_database(self):
-        for raw in (A, URL_B if False else "https://www.notion.so/x-" + A, A[:8] + "-" + A[8:12] + "-" + A[12:16] + "-" + A[16:20] + "-" + A[20:]):
+        for raw in (A, "https://www.notion.so/x-" + A, A[:8] + "-" + A[8:12] + "-" + A[12:16] + "-" + A[16:20] + "-" + A[20:]):
             ok, msg = bl.validate_backup_database(raw, [A])
             self.assertEqual((ok, msg), (False, bl.DB_SAME_AS_MEMORY))
 
@@ -33,7 +33,7 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(bl.validate_backup_database(B, []), (True, ""))
 
     def test_memory_side_refuses_backup_database(self):
-        self.assertEqual(bl.validate_memory_database(B, URL_B and B), (False, bl.DB_SAME_AS_BACKUP))
+        self.assertEqual(bl.validate_memory_database(B, B), (False, bl.DB_SAME_AS_BACKUP))
         self.assertEqual(bl.validate_memory_database(A, B), (True, ""))
         self.assertEqual(bl.validate_memory_database(A, None), (True, ""))
         self.assertFalse(bl.validate_memory_database("zzz", B)[0])

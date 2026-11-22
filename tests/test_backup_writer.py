@@ -464,5 +464,47 @@ class Secrets(WriterCase):
             self.assertEqual(logged, SECRET in err.getvalue())
 
 
+
+
+class SharesDataWithMemoryTest(unittest.TestCase):
+    def _writer(self, info, memory_info, memory_id="a" * 32):
+        from characterchat.memory.backup.writer import McpBackupWriter
+        return McpBackupWriter(None, "n", info, backup_database_id=lambda: None, memory_database_id=lambda: memory_id,
+                               memory_info_provider=memory_info)
+
+    class Info:
+        def __init__(self, db, sources=(), fail=None):
+            self.db, self.sources, self.fail = db, sources, fail
+
+        def get(self, _id, **kw):
+            from types import SimpleNamespace
+            from characterchat.memory.tool_call import TRANSIENT, NotionWriteError
+            if self.fail:
+                raise NotionWriteError(TRANSIENT, "x")
+            return SimpleNamespace(database_id=self.db, data_source_ids=list(self.sources), properties={})
+
+        def cached(self, _id):
+            return None
+
+    def test_shared_source_is_detected_without_a_configured_backup_id(self):
+        w = self._writer(self.Info("b" * 32, ["c" * 32]), self.Info("a" * 32, ["c" * 32]))
+        self.assertTrue(w.shares_data_with_memory("b" * 32))
+
+    def test_distinct_and_equal_and_failing(self):
+        w = self._writer(self.Info("b" * 32, ["d" * 32]), self.Info("a" * 32, ["c" * 32]))
+        self.assertFalse(w.shares_data_with_memory("b" * 32))
+        self.assertTrue(w.shares_data_with_memory("a" * 32))
+        bad = self._writer(self.Info("b" * 32, fail=True), self.Info("a" * 32))
+        with self.assertRaises(Exception):
+            bad.shares_data_with_memory("b" * 32)
+        bad_mem = self._writer(self.Info("b" * 32), self.Info("a" * 32, fail=True))
+        with self.assertRaises(Exception):
+            bad_mem.shares_data_with_memory("b" * 32)
+
+    def test_no_memory_database(self):
+        w = self._writer(self.Info("b" * 32), None, memory_id=None)
+        self.assertFalse(w.shares_data_with_memory("b" * 32))
+
+
 if __name__ == "__main__":
     unittest.main()

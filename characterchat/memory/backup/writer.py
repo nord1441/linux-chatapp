@@ -212,6 +212,22 @@ class McpBackupWriter:
                                "statements": statements})
         self._provider_get(self._info, database_id, force_refresh=True)
 
+    def shares_data_with_memory(self, database_id):
+        """True when the CANDIDATE database_id is the memory database or shares a database / data-source id with it.
+        Saves nothing and needs no configured backup id. Fails closed: BackupError (TRANSIENT/PERMANENT) when the
+        candidate's or the memory database's info cannot be read; the caller then saves nothing."""
+        wanted = ids.normalize(database_id) if database_id else None
+        if wanted is None:
+            raise _error(PERMANENT, "データベースIDが正しくありません")
+        mem_raw = self._memory_id()
+        memory = ids.normalize(mem_raw) if mem_raw else None
+        if memory is None:
+            return False
+        if memory == wanted:
+            return True
+        db = self._provider_get(self._info, wanted)
+        return shares_ids(db, self._memory_info_of(memory))
+
     # ---- scope ----------------------------------------------------------------------------------------------------
 
     @staticmethod
