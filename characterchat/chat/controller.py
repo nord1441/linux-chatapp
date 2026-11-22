@@ -105,11 +105,38 @@ class ChatController:
         self._host = None  # has apply_character(c)
         self._waiting = None
         self._online_timer = None
+        # Sessions with a turn between "send accepted" and "reply saved / turn over" (waiting, generating, detached
+        # ones included), counted per session. Guarded by a lock: a worker thread (the backup pull) reads it.
+        self._inflight = {}
+        self._inflight_lock = threading.Lock()
+        # Emits session_id after a turn's assistant reply is saved (never for failed or cancelled turns). Listeners run
+        # on the emitting worker thread, so they must be thread-safe (BackupSync.request_sync is).
+        self.turn_completed = Observable()
         self.reply_delay = lambda: random.uniform(0, MAX_REPLY_DELAY_SECONDS)
         container.db.changed.connect(lambda table: on_main(self._on_db_changed, table))
         container.settings.changed.connect(lambda key: on_main(self._on_setting, key))
         self._initialize()
         self._restore_wait()
+
+    # ---- in-flight sessions ------------------------------------------------------------------------------------
+
+    def busy_session_ids(self):
+        """Ids of the sessions with a reply in flight (accepted send, delayed-reply wait, generation), including turns
+        detached from the screen. Safe to call from any thread; returns a new set."""
+        with self._inflight_lock:
+            return set(self._inflight)
+
+    def _mark_busy(self, sid):
+        with self._inflight_lock:
+            self._inflight[sid] = self._inflight.get(sid, 0) + 1
+
+    def _unmark_busy(self, sid):
+        with self._inflight_lock:
+            n = self._inflight.get(sid, 0) - 1
+            if n > 0:
+                self._inflight[sid] = n
+            else:
+                self._inflight.pop(sid, None)
 
     # ---- state ------------------------------------------------------------------------------------------------
 
@@ -215,15 +242,20 @@ class ChatController:
             self._fail(None, ChatError(None, f"いまのモデル（{provider_label(sel[0])}）は画像に対応していません", False))
             return False
         branch = None
+        marked = False
         try:
             if self.state.branch_message_id is not None and self.state.session_id is not None:
                 branch = self.c.chats.branch(self.state.session_id, self.state.branch_message_id, now_ms())
                 row = branch
             else:
                 row = self._ensure_session(ch)
+            self._mark_busy(row.id)  # before the user message exists, so a pull cannot slip in between
+            marked = True
             history = self.c.chats.to_history(row.id, images_allowed)  # read BEFORE the new user message
             self.c.chats.append(row.id, "user", t, None, now_ms(), attachments=photos)
         except Exception:
+            if marked:
+                self._unmark_busy(row.id)
             if branch is not None:  # nothing of a failed edit may stay behind: the draft and branch mode are kept
                 try:
                     self.c.chats.delete_local(branch.id)
@@ -239,7 +271,11 @@ class ChatController:
             delay = min(max(self.reply_delay(), 0.0), MAX_REPLY_DELAY_SECONDS)
             self._wait_then_run(_Turn(row.id, ch, history, ""), [t], photos, sel, delay)
             return True
-        images = self.c.chats.load_images(photos) if images_allowed else []
+        try:
+            images = self.c.chats.load_images(photos) if images_allowed else []
+        except Exception:
+            self._unmark_busy(row.id)
+            raise
         self._run_turn(_Turn(row.id, ch, history, t, photos, images), sel)
         return True
 
@@ -281,7 +317,11 @@ class ChatController:
             pass
         if not w.detached:
             self._set(waiting=False, online=True)
-        images = self.c.chats.load_images(w.photos) if (w.photos and self.photos_supported()) else []
+        try:
+            images = self.c.chats.load_images(w.photos) if (w.photos and self.photos_supported()) else []
+        except Exception:
+            self._unmark_busy(w.base.session_id)
+            raise
         text = "\n".join(x for x in w.texts if x.strip())
         base = w.base
         self._run_turn(_Turn(base.session_id, base.character, base.history, text, w.photos, images), sel, detached=w.detached)
@@ -301,6 +341,7 @@ class ChatController:
             if not pending.texts:
                 return
             self._set(busy=True, error=None, streaming_text="", tool_status=None)
+            self._mark_busy(s.session_id)
             self._wait_then_run(_Turn(s.session_id, s.character, pending.history, ""), pending.texts, pending.photos, s.llm,
                                 max(0.0, (p[1] - now_ms()) / 1000.0))
         except Exception as e:
@@ -384,6 +425,7 @@ class ChatController:
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
         history = [User(placeholder(len(m.images), m.text)) if isinstance(m, User) and m.images else m for m in turn.history]
+        self._mark_busy(turn.session_id)
         self._run_turn(_Turn(turn.session_id, turn.character, history, turn.text, turn.photos, ()), self.state.llm)
 
     def retry(self):
@@ -393,6 +435,7 @@ class ChatController:
         self._retry = None
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
+        self._mark_busy(turn.session_id)
         self._run_turn(_Turn(turn.session_id, turn.character, turn.history, turn.text, turn.photos, turn.images), self.state.llm)
 
     def _ensure_session(self, ch):
@@ -409,10 +452,15 @@ class ChatController:
         return row
 
     def _run_turn(self, turn, sel, detached=False):
-        """detached: the conversation was left during the wait, so the screen is not followed (the reply is still saved)."""
+        """detached: the conversation was left during the wait, so the screen is not followed (the reply is still saved).
+        The caller has marked turn.session_id busy; this turn's worker releases it when it is over."""
         provider, model = sel
-        engine = ChatEngine(lambda: self.c.registry.client(provider), self.c.llm_tool_host, HISTORY_TURNS,
-                            self.c.memory_database_id)
+        try:
+            engine = ChatEngine(lambda: self.c.registry.client(provider), self.c.llm_tool_host, HISTORY_TURNS,
+                                self.c.memory_database_id)
+        except Exception:
+            self._unmark_busy(turn.session_id)
+            raise
         if not detached:
             self._active = turn
             self._cancel_online()  # she reads the message now: online until 30 s after the reply
@@ -423,23 +471,29 @@ class ChatController:
 
         def work():
             terminal = None
+            saved = False
             try:
-                sent_text = turn.text if (turn.images or not turn.photos) else placeholder(len(turn.photos), turn.text)
-                for ev in engine.send(turn.character, turn.history, sent_text, model, turn.cancel, turn.images):
-                    if ev[0] in ("complete", "failed"):
-                        terminal = ev
-                        break
-                    on_main(self._on_event, turn, ev)
-            except Cancelled:
-                pass
-            except Exception as e:
-                log("ChatController", f"turn crashed: {type(e).__name__}")
+                try:
+                    sent_text = turn.text if (turn.images or not turn.photos) else placeholder(len(turn.photos), turn.text)
+                    for ev in engine.send(turn.character, turn.history, sent_text, model, turn.cancel, turn.images):
+                        if ev[0] in ("complete", "failed"):
+                            terminal = ev
+                            break
+                        on_main(self._on_event, turn, ev)
+                except Cancelled:
+                    pass
+                except Exception as e:
+                    log("ChatController", f"turn crashed: {type(e).__name__}")
+                finally:
+                    timer.cancel()
+                if terminal is not None and terminal[0] == "complete":
+                    saved = self._complete_bg(turn, sel, terminal)
+                else:
+                    on_main(self._on_failed, turn, terminal)
             finally:
-                timer.cancel()
-            if terminal is not None and terminal[0] == "complete":
-                self._complete_bg(turn, sel, terminal)
-            else:
-                on_main(self._on_failed, turn, terminal)
+                self._unmark_busy(turn.session_id)  # always, so a crash cannot leave the session stuck as busy
+            if saved:
+                self.turn_completed.emit(turn.session_id)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -458,14 +512,16 @@ class ChatController:
             self._set(tool_status=None)
 
     def _complete_bg(self, turn, sel, ev):
-        """Worker thread: store the reply, record memory, then update the screen."""
+        """Worker thread: store the reply, record memory, then update the screen. True when a reply was saved."""
         _, reply, emotion = ev
         now = now_ms()
         label = f"{sel[0]}:{sel[1]}"
         row = None
+        appended = False
         try:
             if reply.strip():
                 self.c.chats.append(turn.session_id, "assistant", reply, emotion, now, label)
+                appended = True
             row = self.c.chats.live_session(turn.session_id)
         except Exception:
             row = None
@@ -474,6 +530,7 @@ class ChatController:
             threading.Thread(target=self.c.recorder.on_turn_complete,
                              args=(row, name, label, placeholder(len(turn.photos), turn.text), reply, now), daemon=True).start()
         on_main(self._on_complete, turn, row)
+        return appended  # the caller releases the busy mark, then announces the completion
 
     def _on_complete(self, turn, row):
         if self._active is not turn:
