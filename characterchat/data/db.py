@@ -291,6 +291,15 @@ _STATE_COLS = (("sessionId", "session_id"), ("pageId", "page_id"), ("databaseId"
                ("rejectedUpdated", "rejected_updated"), ("knownCount", "known_count"))
 
 
+@dataclass(frozen=True)
+class PageOwner:
+    session_id: int
+    page_id: str
+    database_id: str
+    deleted: bool
+    last_activity_at: int
+
+
 def _state(r):
     return BackupState(**{py: r[col] for col, py in _STATE_COLS})
 
@@ -334,6 +343,13 @@ class BackupStateDao:
         """FAILED sessions that still exist locally (a soft-deleted session is no longer backed up)."""
         return self.db.scalar("SELECT COUNT(*) FROM backup_state b JOIN sessions s ON s.id = b.sessionId "
                               "WHERE s.deletedLocally = 0 AND b.status = 'FAILED'")
+
+    def page_owners(self):
+        """Every session that owns a backup page (deleted ones flagged), for matching the backup listing by page id."""
+        return [PageOwner(r["sessionId"], r["pageId"], r["databaseId"], bool(r["deleted"]), r["lastActivityAt"])
+                for r in self.db.query("SELECT b.sessionId AS sessionId, b.pageId AS pageId, b.databaseId AS databaseId, "
+                                       "s.deletedLocally AS deleted, s.lastActivityAt AS lastActivityAt "
+                                       "FROM backup_state b JOIN sessions s ON s.id = b.sessionId WHERE b.pageId IS NOT NULL")]
 
     def retry_failed(self):
         """Every FAILED session back to PENDING with no attempts; returns how many."""
