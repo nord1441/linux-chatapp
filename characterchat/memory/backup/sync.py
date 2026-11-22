@@ -65,8 +65,10 @@ def backup_config(settings):
 @dataclass(frozen=True)
 class CatchUpOutcome:
     """confirmed: the sessions with a page whose page was checked this pass (only those may be written to); None =
-    nothing to gate on (the listing is unusable), so everything is written and the hash chain protects the pages.
-    Sessions without a page are always writable. transient_failure makes the pass a RETRY."""
+    nothing to gate on (pull is off, or the listing is permanently unusable), so everything is written and the hash
+    chain protects the pages; this holds only with transient_failure=False. With transient_failure=True a None
+    confirmed is treated as the empty set (fail closed: no page that could not be checked is written). Sessions
+    without a page are always writable. transient_failure makes the pass a RETRY."""
     confirmed: Optional[Set[int]]
     transient_failure: bool
 
@@ -125,6 +127,8 @@ class BackupSync:
                     confirmed = outcome.confirmed
                     if outcome.transient_failure:
                         retry = True
+                        if confirmed is None:
+                            confirmed = set()  # fail closed: a transient failure never opens the gate
                 except Exception:
                     confirmed, retry = set(), True
             for sid in self._state.dirty_session_ids(self._config.notBefore(), self._key(db)):

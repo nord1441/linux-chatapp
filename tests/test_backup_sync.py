@@ -770,6 +770,16 @@ class CatchUpGateTest(Base):
         self.assertEqual(0, self.st(a.id).written_seq)
         self.assertFalse(any(x["page_id"] == self.st(a.id).page_id for x in self.appends()[n:]))
 
+    def test_transient_failure_without_confirmed_set_fails_closed(self):
+        a, b = self.paged_and_unpaged()
+        page_a = self.st(a.id).page_id
+        n = len(self.appends())
+        self.assertEqual(RETRY, self.sync(catch_up=FakeCatchUp(CatchUpOutcome(None, True))).sync_all())
+        self.assertEqual(0, self.st(a.id).written_seq)
+        self.assertFalse(any(x["page_id"] == page_a for x in self.appends()[n:]))
+        self.assertEqual(0, self.st(b.id).written_seq)  # the page-less one is written (Android parity)
+        self.assertEqual(2, len(self.creates()))
+
     def test_catch_up_failure_writes_no_paged_session_and_retries(self):
         a, b = self.paged_and_unpaged()
         self.assertEqual(RETRY, self.sync(catch_up=FakeCatchUp(error=RuntimeError("boom"))).sync_all())
