@@ -1,5 +1,5 @@
-"""Chat screen (layout B): character full-window behind a translucent chat. The history fades out toward the top
-so the face stays visible; scrolling up enters a reading mode (no fade, dark scrim) until back at the bottom."""
+"""Chat screen (layout B): character full-window behind a translucent chat. Every bubble shares one adjustable
+transparency (settings); scrolling up enters a reading mode (dark scrim, wider bubbles) until back at the bottom."""
 
 import os
 import urllib.parse
@@ -8,73 +8,22 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-gi.require_version("Gsk", "4.0")
-gi.require_version("Graphene", "1.0")
-from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from ..chat.controller import NO_LLM, llm_choice_label  # noqa: E402
+from ..util import on_main  # noqa: E402
 from ..llm.registry import provider_label  # noqa: E402
 from ..llm.types import INVALID_KEY  # noqa: E402
 from .photo_viewer import PhotoViewer  # noqa: E402
 
-# Position (0 = top of the history area, 1 = bottom) -> opacity; the upper part (the face) stays clear.
-FADE_STOPS = [(0.0, 0.0), (0.30, 0.0), (0.42, 0.35), (0.55, 1.0), (1.0, 1.0)]
 SCRIM_ALPHA = 0.55
 READING_ENTER_PX = 24
 READING_EXIT_PX = 6
 THUMB_SIZE = 64
+BUBBLE_CHARS = 48
+# Reading mode: the thread may use the whole width (over the character), so bubbles may be wider too.
+READING_BUBBLE_CHARS = 110
 BRANCH_BANNER = "✎ 分岐して送信（元の会話は残ります）"
-
-
-def _rgba(alpha):
-    c = Gdk.RGBA()
-    c.red = c.green = c.blue = 0.0
-    c.alpha = alpha
-    return c
-
-
-class FadeBin(Gtk.Widget):
-    """Draws its child through a vertical alpha mask; opaque=1 disables the fade (reading mode)."""
-
-    def __init__(self, child):
-        super().__init__(hexpand=True, vexpand=True)
-        self.child = child
-        child.set_parent(self)
-        self.opaque = 0.0
-
-    def set_opaque(self, v):
-        if v != self.opaque:
-            self.opaque = v
-            self.queue_draw()
-
-    def do_measure(self, orientation, for_size):
-        return self.child.measure(orientation, for_size)[:2] + (-1, -1)
-
-    def do_size_allocate(self, width, height, baseline):
-        self.child.allocate(width, height, baseline, None)
-
-    def do_snapshot(self, snapshot):
-        w, h = self.get_width(), self.get_height()
-        if self.opaque >= 1.0 or h <= 0:
-            self.snapshot_child(self.child, snapshot)
-            return
-        rect = Graphene.Rect().init(0, 0, w, h)
-        snapshot.push_mask(Gsk.MaskMode.ALPHA)
-        stops = []
-        for pos, a in FADE_STOPS:
-            s = Gsk.ColorStop()
-            s.offset = pos
-            s.color = _rgba(a + (1.0 - a) * self.opaque)
-            stops.append(s)
-        snapshot.append_linear_gradient(rect, Graphene.Point().init(0, 0), Graphene.Point().init(0, h), stops)
-        snapshot.pop()
-        self.snapshot_child(self.child, snapshot)
-        snapshot.pop()
-
-    def do_dispose(self):
-        if self.child is not None:
-            self.child.unparent()
-            self.child = None
 
 
 class ChatPage(Adw.NavigationPage):
@@ -89,6 +38,12 @@ class ChatPage(Adw.NavigationPage):
         self._stream_bubble = None
         self._stream_label = None
         self._thumb_key = None
+        self._labels = []
+        self._bubble_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self._bubble_css,
+                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self._apply_transparency()
+        self.ctl.c.settings.changed.connect(lambda k: on_main(self._on_setting, k))
 
         overlay = Gtk.Overlay()
         overlay.set_child(avatar)
@@ -105,9 +60,8 @@ class ChatPage(Adw.NavigationPage):
         self.scroller.set_child(self.list_box)
         self.scroller.get_vadjustment().connect("value-changed", self._on_scrolled)
         self.scroller.get_vadjustment().connect("changed", self._on_adjustment_changed)
-        self.fade = FadeBin(self.scroller)
         history = Gtk.Overlay(vexpand=True)
-        history.set_child(self.fade)
+        history.set_child(self.scroller)
         self.back_to_latest = Gtk.Button(label="最新へ戻る", halign=Gtk.Align.CENTER, valign=Gtk.Align.END, margin_bottom=8,
                                          css_classes=["pill", "suggested-action"], visible=False)
         self.back_to_latest.connect("clicked", lambda *_: self._scroll_to_bottom())
@@ -169,6 +123,8 @@ class ChatPage(Adw.NavigationPage):
         self.char_btn.set_popover(self.char_pop)
         self.char_btn.connect("notify::active", lambda b, _: b.get_active() and self._fill_characters())
         bar.append(self.char_btn)
+        self.presence = Gtk.Label(label="●", css_classes=["presence"], visible=False)
+        bar.append(self.presence)
         spacer = Gtk.Box(hexpand=True)
         bar.append(spacer)
         self.llm_btn = Gtk.MenuButton(tooltip_text="LLMを切り替える", css_classes=["flat"])
@@ -221,6 +177,18 @@ class ChatPage(Adw.NavigationPage):
         items.append(("設定で変更", False, self.win.open_llm_settings))
         self._menu_list(self.llm_pop, items)
 
+    def _apply_transparency(self):
+        a = 1.0 - self.ctl.c.settings.history_transparency()
+        self._bubble_css.load_from_string(
+            f".bubble-user {{ background-color: alpha(@accent_bg_color, {a:.2f}); }}\n"
+            f".bubble-assistant {{ background-color: alpha(@window_bg_color, {a:.2f}); }}\n")
+
+    def _on_setting(self, key):
+        if key == "history.transparency":
+            self._apply_transparency()
+        elif key == "reply.delayed":
+            self.render()
+
     # ---- rendering --------------------------------------------------------------------------------------------
 
     def render(self):
@@ -237,15 +205,21 @@ class ChatPage(Adw.NavigationPage):
         elif s.streaming_text != self._rendered_stream:
             self._rendered_stream = s.streaming_text
             self._update_streaming(s)  # only the growing reply changes: photo bubbles are not rebuilt per delta
-        self.status.set_visible(bool(s.tool_status and s.tool_status.strip()))
-        self.status.set_label(s.tool_status or "")
+        chip = s.tool_status if (s.tool_status and s.tool_status.strip()) else ("入力中…" if s.typing else "")
+        self.status.set_visible(bool(chip))
+        self.status.set_label(chip)
+        delayed = self.ctl.c.settings.delayed_reply_enabled()
+        self.presence.set_visible(delayed and s.character is not None)
+        self.presence.set_tooltip_text("オンライン" if s.online else "オフライン")
+        for cls, on in (("online", s.online), ("offline", not s.online)):
+            (self.presence.add_css_class if on else self.presence.remove_css_class)(cls)
         if s.error is not None:
             self.error_label.set_label(s.error.message)
             self.retry_btn.set_visible(s.error.can_retry)
             self.nophoto_btn.set_visible(s.error.photo_hint)
             self.settings_btn.set_visible(s.error.kind == INVALID_KEY or s.llm is None or s.character is None)
         self.error_box.set_visible(s.error is not None)
-        self.send_btn.set_sensitive(not s.busy)
+        self.send_btn.set_sensitive(self._can_send(s))
 
     def _render_composer(self, s):
         supported = self.ctl.photos_supported()
@@ -327,6 +301,7 @@ class ChatPage(Adw.NavigationPage):
             nxt = child.get_next_sibling()
             self.list_box.remove(child)
             child = nxt
+        self._labels = []
         for m in s.messages:
             self.list_box.append(self._bubble(m.text, m.role == "user", m))
         self._stream_bubble = self._stream_label = None
@@ -354,7 +329,10 @@ class ChatPage(Adw.NavigationPage):
         if atts:
             box.append(self._photo_grid(atts))
         if text or not atts:
-            box.append(Gtk.Label(label=text, wrap=True, wrap_mode=2, xalign=0, max_width_chars=48))
+            lbl = Gtk.Label(label=text, wrap=True, wrap_mode=2, xalign=0,
+                            max_width_chars=READING_BUBBLE_CHARS if self.reading else BUBBLE_CHARS)
+            self._labels.append(lbl)
+            box.append(lbl)
         if message is not None:
             for gesture in (Gtk.GestureClick(button=3), Gtk.GestureLongPress()):
                 gesture.connect("pressed", lambda *_a, w=box, m=message: self._message_menu(w, m))
@@ -449,7 +427,8 @@ class ChatPage(Adw.NavigationPage):
 
     def _set_reading(self, on):
         self.reading = on
-        self.fade.set_opaque(1.0 if on else 0.0)
+        for lbl in self._labels:
+            lbl.set_max_width_chars(READING_BUBBLE_CHARS if on else BUBBLE_CHARS)
         self.scrim.set_opacity(SCRIM_ALPHA if on else 0.0)
         self.back_to_latest.set_visible(on)
 
@@ -460,10 +439,14 @@ class ChatPage(Adw.NavigationPage):
             self._set_reading(False)
         return False
 
+    @staticmethod
+    def _can_send(s):
+        return not s.busy or (s.waiting and s.branch_message_id is None)  # while the character is away more can be sent
+
     def _send(self):
         text = self.entry.get_text()
         s = self.ctl.state
-        if (not text.strip() and not s.draft_photos) or s.busy:
+        if (not text.strip() and not s.draft_photos) or not self._can_send(s):
             return
         if s.draft_photos and s.llm is not None and not self.ctl.photos_supported():
             return self.win.toast(f"いまのモデル（{provider_label(s.llm[0])}）は画像に対応していません")
