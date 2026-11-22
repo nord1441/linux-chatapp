@@ -188,14 +188,14 @@ def fit_labels(emotion: Optional[str], llm: Optional[str]) -> Tuple[Optional[str
 @dataclass(frozen=True)
 class Line:
     """prev_hash: None = line written before chains existed (not checked), "" = the first message,
-    otherwise chain_hash of the previous message."""
+    otherwise chain_hash of the previous message. Defaults to None (as Kotlin): no "h" field is written."""
     seq: int
     role: str
     text: str
     emotion: Optional[str]
     created_at: int
     llm_label: Optional[str]
-    prev_hash: Optional[str] = ""
+    prev_hash: Optional[str] = None
 
 
 def chain_hash(line: Line) -> str:
@@ -253,8 +253,11 @@ def encode(lines: List[Line]) -> str:
     for l in lines:
         if l.role not in _ROLES:
             raise ValueError("role must be user or assistant")
-        if l.seq < 0:
-            raise ValueError("seq must not be negative")
+        for name, v, lo, hi in (("seq", l.seq, 0, _INT_MAX), ("created_at", l.created_at, _LONG_MIN, _LONG_MAX)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise ValueError(name + " must be an int")
+            if v < lo or v > hi:
+                raise ValueError(name + " out of range")
         if _ulen(l.text) > limits.max_message_chars:
             raise ValueError("text too long")
         if l.emotion is not None and _ulen(l.emotion) > MAX_EMOTION_CHARS:

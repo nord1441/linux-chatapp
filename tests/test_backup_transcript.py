@@ -33,7 +33,7 @@ def page(*lines):
 
 class SharedCases(unittest.TestCase):
     def test_every_case(self):
-        self.assertGreater(len(CASES), 100)
+        self.assertEqual(137, len(CASES))
         for c in CASES:
             with self.subTest(c["name"]):
                 lines = [to_line(x, c["name"]) for x in c["lines"]]
@@ -43,6 +43,7 @@ class SharedCases(unittest.TestCase):
                             t.encode(lines)
                     else:
                         self.assertEqual(c["encoded"], t.encode(lines))
+                    self.assertEqual(len(lines), len(c["hashes"]))
                     for ln, h in zip(lines, c["hashes"]):
                         self.assertEqual(h, t.chain_hash(ln))
                 else:
@@ -92,8 +93,14 @@ class Chain(unittest.TestCase):
         r = t.decode(page(L(0, "a"), L(1, "b"), L(2, "c")))
         self.assertEqual([0, 1, 2], [x.seq for x in r.lines])
 
-    def test_default_prev_hash_is_first_message(self):
-        self.assertEqual("", Line(0, "user", "a", None, 1, None).prev_hash)
+    def test_default_prev_hash_is_legacy_none(self):
+        ln = Line(0, "user", "a", None, 1, None)
+        self.assertIsNone(ln.prev_hash)
+        enc = t.encode([ln, Line(1, "user", "b", None, 2, None)])
+        self.assertNotIn('"h"', enc)
+        r = t.decode(t.header("s") + "\n\n" + enc)
+        self.assertEqual([None, None], [x.prev_hash for x in r.lines])
+        self.assertEqual([0, 1], [x.seq for x in r.lines])
 
 
 class Rejections(unittest.TestCase):
@@ -106,6 +113,12 @@ class Rejections(unittest.TestCase):
         for bad in (L(0, role="system"), L(-1), L(0, "x" * 200_001), L(0, emotion="e" * 65), L(0, llm="l" * 257)):
             with self.assertRaises(ValueError):
                 t.encode([bad])
+
+    def test_encode_numeric_ranges(self):
+        for bad in (L(2**31), L(True), L(0, at=2**63), L(0, at=-2**63 - 1), L(0, at=True), L(1.5)):
+            with self.assertRaises(ValueError):
+                t.encode([bad])
+        t.encode([L(2**31 - 1, at=-2**63), L(0, at=2**63 - 1)])
 
     def test_decode_reasons(self):
         self.assertEqual("CORRUPT", self.reason("nothing"))
