@@ -131,3 +131,44 @@ class SettingsStore:
 
     def set_consent_accepted_at(self, millis):
         self.set("consent.acceptedAt", int(millis))
+
+    # ---- history transparency / delayed replies ---------------------------------------------------------------
+
+    HISTORY_TRANSPARENCY_DEFAULT = 0.1
+    HISTORY_TRANSPARENCY_MAX = 0.9
+
+    def history_transparency(self):
+        """How see-through the history bubbles are (0 = solid)."""
+        v = self.get("history.transparency")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            return self.HISTORY_TRANSPARENCY_DEFAULT
+        return min(max(float(v), 0.0), self.HISTORY_TRANSPARENCY_MAX)
+
+    def set_history_transparency(self, v):
+        self.set("history.transparency", min(max(float(v), 0.0), self.HISTORY_TRANSPARENCY_MAX))
+
+    def delayed_reply_enabled(self):
+        """Answer after a random delay, like a person would. Missing or wrongly typed = False."""
+        return self.get("reply.delayed") is True
+
+    def set_delayed_reply_enabled(self, v):
+        self.set("reply.delayed", bool(v))
+
+    def pending_replies(self):
+        """[(session_id, deadline_epoch_ms)] of the delays still running when the app was last closed."""
+        v = self.get("reply.pending")
+        out = []
+        if isinstance(v, list):
+            for e in v:
+                if (isinstance(e, list) and len(e) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in e)):
+                    out.append((e[0], e[1]))
+        return out
+
+    def put_pending_reply(self, session_id, deadline_ms):
+        cur = [e for e in self.pending_replies() if e[0] != session_id] + [(session_id, int(deadline_ms))]
+        self.set("reply.pending", [list(e) for e in cur])
+
+    def remove_pending_reply(self, session_id=None):
+        """Forgets the wait of one session (None = of every session)."""
+        cur = [] if session_id is None else [e for e in self.pending_replies() if e[0] != session_id]
+        self.set("reply.pending", [list(e) for e in cur] or None)

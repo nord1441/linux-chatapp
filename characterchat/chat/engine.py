@@ -7,6 +7,8 @@ text answer; a turn never completes empty (FALLBACK_REPLY).
 """
 
 import json
+import os
+from datetime import datetime
 
 from ..avatar.emotion import NEUTRAL, TROUBLED
 from ..llm.types import (Assistant, INVALID_KEY, LlmException, LlmRequest, OTHER, TextDelta, ToolCall,
@@ -55,12 +57,27 @@ class _Turn:
         return out
 
 
+def local_now():
+    """The device clock as an aware datetime whose tzinfo carries the IANA zone name when it can be found."""
+    now = datetime.now().astimezone()
+    try:
+        from zoneinfo import ZoneInfo
+        name = os.environ.get("TZ") or os.path.realpath("/etc/localtime").split("zoneinfo/")[-1]
+        if name and "/" in name or name == "UTC":
+            return now.astimezone(ZoneInfo(name))
+    except Exception:
+        pass
+    return now
+
+
 class ChatEngine:
-    def __init__(self, client, tools, history_turns=20, notion_database_id=lambda: None):
+    def __init__(self, client, tools, history_turns=20, notion_database_id=lambda: None, now=None):
         self._client = client
         self._tools = tools
         self._history_turns = history_turns
         self._db = notion_database_id
+        # The device's current date and time, read once per turn (tests pass a fixed one).
+        self._now = now or (local_now)
 
     def send(self, character, history, user_text, model, cancel=None, images=()):
         try:
@@ -78,7 +95,7 @@ class ChatEngine:
         if llm is None:
             raise LlmException(INVALID_KEY, "APIキーが設定されていません")
         offered = self._list_tools() if llm.capabilities.tools else []
-        system = prompt.system(character, self._db(), tools_available=bool(offered))
+        system = prompt.system(character, self._db(), tools_available=bool(offered), now=self._now())
         messages = self._trim(history) + [User(user_text, tuple(images))]
         turn = _Turn()
         rounds = 0

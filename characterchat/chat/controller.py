@@ -7,6 +7,7 @@ starts a new session; switching the LLM keeps it. A turn still running when the 
 background and is saved to its own session.
 """
 
+import random
 import threading
 from dataclasses import dataclass, replace
 
@@ -22,6 +23,8 @@ from .repository import needs_new_session, now_ms
 HISTORY_TURNS = 20
 MAX_PHOTOS = 4
 EMOTION_REVERT_SECONDS = 5.0
+MAX_REPLY_DELAY_SECONDS = 2 * 60.0
+ONLINE_AFTER_REPLY_SECONDS = 30.0
 TURN_TIMEOUT_SECONDS = 300
 NO_CHARACTER = "キャラクターが未設定です"
 NO_LLM = "LLMが選択されていません"
@@ -59,6 +62,12 @@ class ChatState:
     ready: bool = False
     draft_photos: tuple = ()
     branch_message_id: int = None
+    # Delayed replies: the character is "away" until the random delay is over (busy stays set, sending is allowed).
+    waiting: bool = False
+    # The model is generating the reply right now (not while waiting out the delay).
+    typing: bool = False
+    # The character reads the message and answers, and stays online for ONLINE_AFTER_REPLY_SECONDS after the reply.
+    online: bool = False
 
 
 class _Turn:
@@ -72,6 +81,17 @@ class _Turn:
         self.cancel = CancelToken()
 
 
+class _Waiting:
+    """A delayed reply being waited out: the user messages sent meanwhile (oldest first) are answered together."""
+
+    def __init__(self, base, texts, photos):
+        self.base = base
+        self.texts = list(texts)
+        self.photos = list(photos)
+        self.timer = None
+        self.detached = False  # the conversation was left: the wait goes on, the reply is saved to its session
+
+
 class ChatController:
     def __init__(self, container):
         self.c = container
@@ -83,9 +103,13 @@ class ChatController:
         self._revert = None
         self._avatar = None  # AvatarController
         self._host = None  # has apply_character(c)
+        self._waiting = None
+        self._online_timer = None
+        self.reply_delay = lambda: random.uniform(0, MAX_REPLY_DELAY_SECONDS)
         container.db.changed.connect(lambda table: on_main(self._on_db_changed, table))
         container.settings.changed.connect(lambda key: on_main(self._on_setting, key))
         self._initialize()
+        self._restore_wait()
 
     # ---- state ------------------------------------------------------------------------------------------------
 
@@ -171,8 +195,11 @@ class ChatController:
         """Starts a turn. True when it was accepted (the UI may clear its input); False when ignored or failed up front."""
         t = text.strip()
         photos = self.state.draft_photos
-        if (not t and not photos) or self.state.busy:
+        s = self.state
+        if (not t and not photos) or (s.busy and not (s.waiting and s.branch_message_id is None)):  # while the character is away more can be sent
             return False
+        if s.waiting:
+            return self._add_while_waiting(t, photos)
         ch, sel = self.state.character, self.state.llm
         self._set(busy=True, error=None, streaming_text="", tool_status=None)
         self._cancel_revert()
@@ -208,9 +235,88 @@ class ChatController:
         if branch is not None:
             self._skip_gap_once = True
             self._set(session_id=branch.id, messages=tuple(self.c.chats.messages(branch.id)), branch_message_id=None)
+        if self.c.settings.delayed_reply_enabled():
+            delay = min(max(self.reply_delay(), 0.0), MAX_REPLY_DELAY_SECONDS)
+            self._wait_then_run(_Turn(row.id, ch, history, ""), [t], photos, sel, delay)
+            return True
         images = self.c.chats.load_images(photos) if images_allowed else []
         self._run_turn(_Turn(row.id, ch, history, t, photos, images), sel)
         return True
+
+    # ---- delayed replies --------------------------------------------------------------------------------------
+
+    def _add_while_waiting(self, t, photos):
+        """A message sent while the character is away: stored now, answered together with the earlier ones."""
+        w = self._waiting
+        if w is None:
+            return False
+        try:
+            self.c.chats.append(w.base.session_id, "user", t, None, now_ms(), attachments=photos)
+        except Exception:
+            self._set(error=ChatError(None, SAVE_FAILED, False))
+            return False
+        w.texts.append(t)
+        w.photos.extend(photos)
+        self._set(draft_photos=())
+        return True
+
+    def _wait_then_run(self, base, texts, photos, sel, delay_s):
+        """The character is away for delay_s, then reads all texts (and photos) and answers them in one turn, online."""
+        w = _Waiting(base, texts, photos)
+        self._waiting = w
+        self._cancel_online()
+        try:
+            self.c.settings.put_pending_reply(base.session_id, now_ms() + int(delay_s * 1000))  # a restart keeps the remaining time
+        except Exception:
+            pass
+        self._set(waiting=True, online=False)
+        w.timer = Timer(delay_s, lambda: self._wait_done(w, sel))
+
+    def _wait_done(self, w, sel):
+        if self._waiting is w:
+            self._waiting = None
+        try:
+            self.c.settings.remove_pending_reply(w.base.session_id)
+        except Exception:
+            pass
+        if not w.detached:
+            self._set(waiting=False, online=True)
+        images = self.c.chats.load_images(w.photos) if (w.photos and self.photos_supported()) else []
+        text = "\n".join(x for x in w.texts if x.strip())
+        base = w.base
+        self._run_turn(_Turn(base.session_id, base.character, base.history, text, w.photos, images), sel, detached=w.detached)
+
+    def _restore_wait(self):
+        """The app was closed during a delay: carry on with the time that is left (nothing left = answer now)."""
+        try:
+            pend = self.c.settings.pending_replies()
+            if not pend:
+                return
+            s = self.state
+            p = next((x for x in pend if x[0] == s.session_id), None)  # only the shown conversation is carried on
+            self.c.settings.remove_pending_reply(None)
+            if p is None or s.character is None or s.llm is None or s.session_id is None or s.busy:
+                return
+            pending = self.c.chats.history_and_pending(s.session_id, self.photos_supported())
+            if not pending.texts:
+                return
+            self._set(busy=True, error=None, streaming_text="", tool_status=None)
+            self._wait_then_run(_Turn(s.session_id, s.character, pending.history, ""), pending.texts, pending.photos, s.llm,
+                                max(0.0, (p[1] - now_ms()) / 1000.0))
+        except Exception as e:
+            log("ChatController", f"restoring the wait failed: {type(e).__name__}")
+
+    def _cancel_online(self):
+        if self._online_timer is not None:
+            self._online_timer.cancel()
+            self._online_timer = None
+
+    def _offline_soon(self):
+        """The character stays online for a while after answering, then goes offline."""
+        if not self.state.online:
+            return
+        self._cancel_online()
+        self._online_timer = Timer(ONLINE_AFTER_REPLY_SECONDS, lambda: self._set(online=False))
 
     # ---- photos -----------------------------------------------------------------------------------------------
 
@@ -302,11 +408,15 @@ class ChatController:
         self._set(session_id=row.id, messages=())
         return row
 
-    def _run_turn(self, turn, sel):
+    def _run_turn(self, turn, sel, detached=False):
+        """detached: the conversation was left during the wait, so the screen is not followed (the reply is still saved)."""
         provider, model = sel
         engine = ChatEngine(lambda: self.c.registry.client(provider), self.c.llm_tool_host, HISTORY_TURNS,
                             self.c.memory_database_id)
-        self._active = turn
+        if not detached:
+            self._active = turn
+            self._cancel_online()  # she reads the message now: online until 30 s after the reply
+            self._set(typing=True, online=True)
         timer = threading.Timer(TURN_TIMEOUT_SECONDS, turn.cancel.cancel)
         timer.daemon = True
         timer.start()
@@ -369,7 +479,8 @@ class ChatController:
         if self._active is not turn:
             return
         self._active = None
-        self._set(busy=False, streaming_text="", tool_status=None, error=None)
+        self._set(busy=False, typing=False, streaming_text="", tool_status=None, error=None)
+        self._offline_soon()
         if row is None:
             if self.state.session_id == turn.session_id:
                 self._set(session_id=None, messages=())
@@ -395,7 +506,8 @@ class ChatController:
 
     def _fail(self, turn, error):
         self._retry = turn if error.can_retry else None
-        self._set(busy=False, streaming_text="", tool_status=None, error=error)
+        self._set(busy=False, typing=False, streaming_text="", tool_status=None, error=error)
+        self._offline_soon()
         if turn is not None:
             self._schedule_revert(turn.character)
 
@@ -406,11 +518,15 @@ class ChatController:
 
     def _reset_conversation(self):
         self.cancel_branch_edit()
+        if self._waiting is not None:  # still away: the wait goes on and the reply is saved to its session
+            self._waiting.detached = True
+            self._waiting = None
         self._active = None  # a turn in flight finishes in the background and is saved to its session
         self._neutral_now()
         self._retry = None
         self._skip_gap_once = False
-        self._set(session_id=None, messages=(), streaming_text="", tool_status=None, error=None, busy=False)
+        self._set(session_id=None, messages=(), streaming_text="", tool_status=None, error=None, busy=False, waiting=False,
+              typing=False, online=False)
 
     def new_conversation(self):
         self._reset_conversation()
