@@ -117,8 +117,8 @@ class WriterCase(unittest.TestCase):
         self._warm = None
 
     def writer(self, page_db=lambda _: None):
-        info = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.backup)
-        mem = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.memory)
+        info = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.backup, quiet=True)
+        mem = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.memory, quiet=True)
         return McpBackupWriter(self.hub, "notion1", info, page_db, parent_resolver=FetchParentResolver(self.hub, "notion1__"),
                                memory_info_provider=mem, backup_database_id=lambda: self.backup,
                                memory_database_id=lambda: self.memory, tz=timezone.utc)
@@ -265,7 +265,7 @@ class Read(WriterCase):
         self.assertTrue(content.endswith("tail line\n```"))
         self.assertNotIn("<content>", content)
 
-    def test_codeblock_fixture_round_trips_through_decode(self):
+    def test_codeblock_fixture_content_is_returned_exactly(self):
         env = json.loads(res("fetch-page-codeblock.json"))
         self.hub.override = lambda b, a: ToolResult(res("fetch-page-codeblock.json"), False) \
             if b == "notion-fetch" and ids.normalize(a["id"]) == ids.normalize(PAGE) else None
@@ -273,6 +273,24 @@ class Read(WriterCase):
         text = env["text"]
         self.assertEqual(text[text.index("<content>\n") + 10:text.rindex("\n</content>")], content)
         self.assertTrue(content.startswith("````txt\nline1 with ``` fence inside"))
+
+
+class ReadDecode(WriterCase):
+    def test_read_page_then_decode_returns_the_lines(self):
+        lines = [tr.Line(0, "user", "こんにちは", None, 1000, None, ""),
+                 tr.Line(1, "assistant", "long " + "x" * 4000 + " ``` fence", "joy", 2000, "fugu", None)]
+        lines[1] = tr.Line(1, "assistant", lines[1].text, "joy", 2000, "fugu", tr.chain_hash(lines[0]))
+        body = tr.header("sid-9") + "\n\n" + tr.encode(lines)
+        # Notion hands back a fence with a language name; same envelope as fetch-page-codeblock.json
+        env = json.loads(res("fetch-page-codeblock.json"))
+        a, b = env["text"].index("<content>\n") + 10, env["text"].rindex("\n</content>")
+        env["text"] = env["text"][:a] + body + env["text"][b:]
+        self.hub.override = lambda bare, args: ToolResult(json.dumps(env), False) \
+            if bare == "notion-fetch" and ids.normalize(args["id"]) == PAGE else None
+        got = tr.decode(self.writer().read_page(DB, PAGE))
+        self.assertIsInstance(got, tr.Ok)
+        self.assertEqual("sid-9", got.sync_id)
+        self.assertEqual(lines, got.lines)
 
 
 class Ddl(WriterCase):
@@ -306,6 +324,19 @@ class Ddl(WriterCase):
 
 
 class Scope(WriterCase):
+    def test_security_arguments_are_required(self):
+        info = NotionDatabaseInfoProvider(self.hub, "notion1", Store())
+        with self.assertRaises(TypeError):
+            McpBackupWriter(self.hub, "notion1", info, lambda _: None)
+        with self.assertRaises(TypeError):
+            McpBackupWriter(self.hub, "notion1", info, lambda _: None, backup_database_id=lambda: DB)
+
+    def test_memory_database_as_target_is_refused_even_if_current(self):
+        self.backup = MEM_DB
+        w = self.writer()
+        self.expect(PERMANENT, lambda: w.create_session_page(MEM_DB, "t", "c", "l", AT, tr.header("s")))
+        self.assertEqual(0, self.writes())
+
     def every_call(self, w, db):
         return [lambda: w.ensure_database_properties(db),
                 lambda: w.create_session_page(db, "t", "c", "l", AT, tr.header("s")),
@@ -357,9 +388,9 @@ class Scope(WriterCase):
         self.assertEqual(1, len(self.hub.named("create-pages")))
 
     def test_memory_configured_without_provider_fails_closed(self):
-        info = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.backup)
+        info = NotionDatabaseInfoProvider(self.hub, "notion1", Store(), current_database_id=lambda: self.backup, quiet=True)
         w = McpBackupWriter(self.hub, "notion1", info, lambda _: None, backup_database_id=lambda: DB,
-                            memory_database_id=lambda: MEM_DB)
+                            memory_database_id=lambda: MEM_DB, memory_info_provider=None)
         self.expect(TRANSIENT, lambda: w.list_sessions(DB, None))
 
     def test_without_memory_database_it_is_never_fetched(self):
@@ -410,9 +441,27 @@ class Secrets(WriterCase):
 
     def test_schema_error_text_not_in_message(self):
         self.hub.override = lambda b, a: ToolResult(f"validation {SECRET}", True) if b == "notion-fetch" and ids.normalize(a["id"]) == DB else None
-        with redirect_stderr(io.StringIO()):
+        err = io.StringIO()
+        with redirect_stderr(err):
             e = self.expect(PERMANENT, lambda: self.writer().list_sessions(DB, None))
         self.assertNotIn(SECRET, str(e))
+        self.assertNotIn(SECRET, err.getvalue())
+
+    def test_memory_schema_error_text_not_logged(self):
+        self.hub.override = lambda b, a: ToolResult(f"boom {SECRET}", True) if b == "notion-fetch" and ids.normalize(a["id"]) == MEM_DB else None
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.expect(TRANSIENT, lambda: self.writer().list_sessions(DB, None))
+        self.assertNotIn(SECRET, err.getvalue())
+
+    def test_provider_logs_unless_quiet(self):
+        self.hub.override = lambda b, a: ToolResult(f"validation {SECRET}", True) if b == "notion-fetch" else None
+        for quiet, logged in ((False, True), (True, False)):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                with self.assertRaises(Exception):
+                    NotionDatabaseInfoProvider(self.hub, "notion1", Store(), quiet=quiet).get(DB)
+            self.assertEqual(logged, SECRET in err.getvalue())
 
 
 if __name__ == "__main__":

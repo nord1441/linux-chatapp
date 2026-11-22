@@ -101,8 +101,11 @@ def _error(kind, message=None):
 
 
 class McpBackupWriter:
-    def __init__(self, raw_host, server_id, info_provider, page_database_of=None, *, parent_resolver=None,
-                 memory_info_provider=None, backup_database_id=None, memory_database_id=None, tz=None, timeout=60):
+    def __init__(self, raw_host, server_id, info_provider, page_database_of=None, *, backup_database_id,
+                 memory_database_id, memory_info_provider, parent_resolver=None, tz=None, timeout=60):
+        """backup_database_id / memory_database_id: callables (memory's may return None when no memory database is
+        configured). memory_info_provider may be None only when no memory database is ever configured: None with a
+        configured memory id fails closed (TRANSIENT). Use quiet=True providers (no Notion text in logs)."""
         self._raw = raw_host
         self._info = info_provider
         self._page_db = page_database_of or (lambda _: None)
@@ -219,9 +222,9 @@ class McpBackupWriter:
 
     def _check_database(self, database_id, force_refresh=False):
         wanted = ids.normalize(database_id) if database_id else None
-        raw = self._backup_id() if self._backup_id else database_id
+        raw = self._backup_id()
         current = ids.normalize(raw) if raw else None
-        mem_raw = self._memory_id() if self._memory_id else None
+        mem_raw = self._memory_id()
         memory = ids.normalize(mem_raw) if mem_raw else None
         if wanted is None or current is None or wanted != current:
             raise _error(PERMANENT, "バックアップ先のデータベースではありません")

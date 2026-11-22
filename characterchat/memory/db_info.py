@@ -58,8 +58,9 @@ class SettingsDatabaseInfoStore:
 
 
 class NotionDatabaseInfoProvider:
-    def __init__(self, raw_host, server_id, store, current_database_id=None, ttl=DEFAULT_TTL, clock=time.time):
+    def __init__(self, raw_host, server_id, store, current_database_id=None, ttl=DEFAULT_TTL, clock=time.time, quiet=False):
         self._raw = raw_host
+        self._quiet = quiet
         self._fetch_tool = f"{server_id}__notion-fetch"
         self._store = store
         self._current = current_database_id
@@ -175,4 +176,4 @@ class NotionDatabaseInfoProvider:
             raise NotionWriteError(PERMANENT, parsers.UNREADABLE) from None
 
     def _fetch(self, the_id):
-        return tool_call.call(self._raw, self._fetch_tool, json.dumps({"id": the_id}))
+        return tool_call.call(self._raw, self._fetch_tool, json.dumps({"id": the_id}), quiet=self._quiet)
