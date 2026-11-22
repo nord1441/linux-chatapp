@@ -540,6 +540,29 @@ class DatabaseSwitchTest(Base):
         self.assertEqual(list(self.writer.pages)[-1], st.page_id)
         self.assertEqual(["1", "2", "3"], [l.text for l in self.decoded(st.page_id)])
 
+    def test_switching_the_database_mid_pass_fails_no_session_and_the_next_pass_copies(self):
+        s1, s2 = self.session(), self.session(T0 + 1)
+        self.say(s1, "a", "b")
+        self.say(s2, "c", "d")
+        sy = self.sync()
+
+        def script(call):
+            if call[1]["database_id"] == DB:  # the user switches while this pass runs on the old database
+                self.database_id = DB2
+                raise permanent("バックアップ先のデータベースではありません")
+
+        self.writer.script = script
+        self.assertEqual(RETRY, sy.sync_all())
+        self.assertEqual(0, self.dao.failed_count())
+        for s in (s1, s2):
+            st = self.st(s.id)
+            self.assertTrue(st is None or (st.status != "FAILED" and st.attempts == 0))
+        self.writer.script = lambda call: None
+        self.assertEqual(DONE, sy.sync_all())
+        self.assertEqual({DB2}, {c["database_id"] for c in self.creates()})
+        for s in (s1, s2):
+            self.assertEqual(DB2, self.st(s.id).database_id)
+
     def test_copies_fully_synced_sessions_and_leaves_the_old_page_alone(self):
         s = self.session()
         self.say(s, "1", "2")

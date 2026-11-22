@@ -24,6 +24,16 @@ def page(title, tag, content, scroll=True):
     return p
 
 
+def plain_row(cls, title, subtitle="", **kw):
+    """An Adw row whose title / subtitle are shown literally (Notion / LLM / imported text must not be parsed as markup).
+    use_markup is switched off BEFORE the text is set."""
+    row = cls(use_markup=False, **kw)
+    row.set_title(title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    return row
+
+
 def vbox(spacing=12, **kw):
     return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, **kw)
 

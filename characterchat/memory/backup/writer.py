@@ -127,14 +127,6 @@ class McpBackupWriter:
     is_safe_statement = staticmethod(is_safe_statement)
     shares_ids = staticmethod(shares_ids)
 
-    def invalidate(self):
-        """The database (or its views) changed: forget cached view ids and parents."""
-        with self._view_lock:
-            self._view_ids.clear()
-        self._parents.clear()
-
-    # ---- public ---------------------------------------------------------------------------------------------------
-
     def create_session_page(self, database_id, title, character_name, llm_label, started_at_ms, header):
         db = self._check_database(database_id)
         decoded = transcript.decode(header)
@@ -227,6 +219,18 @@ class McpBackupWriter:
             return True
         db = self._provider_get(self._info, wanted)
         return shares_ids(db, self._memory_info_of(memory))
+
+    def shares_data_with_database(self, candidate_id, other_id):
+        """True when the two databases are the same or share a database / data-source id (either way round). Reads both
+        infos (quiet, in memory only) and saves nothing. Fails closed: BackupError (TRANSIENT/PERMANENT) when either
+        cannot be read; the caller then saves nothing."""
+        a = ids.normalize(candidate_id) if candidate_id else None
+        b = ids.normalize(other_id) if other_id else None
+        if a is None or b is None:
+            raise _error(PERMANENT, "データベースIDが正しくありません")
+        if a == b:
+            return True
+        return shares_ids(self._provider_get(self._info, a), self._provider_get(self._info, b))
 
     # ---- scope ----------------------------------------------------------------------------------------------------
 

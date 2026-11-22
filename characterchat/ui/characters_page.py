@@ -11,7 +11,7 @@ from ..avatar.pmx_morph_names import read_cached
 from ..avatar.suggester import suggest
 from ..util import on_main, run_async
 from . import card_ui
-from .common import button, clear, confirm, label, vbox
+from .common import button, clear, plain_row, confirm, label, vbox
 
 IMPORT_ERRORS = {ch.NO_PMX: "PMXファイルが見つかりません", ch.INVALID_PATH: "フォルダの構造が不正です",
                  ch.TOO_LARGE: "ファイルが大きすぎます", ch.IO: "読み込みに失敗しました"}
@@ -58,7 +58,7 @@ class CharacterListPage:
             badges = ["読み込み済み" if c.model_pmx else "モデル未設定"]
             if selected is not None and selected.id == c.id:
                 badges.insert(0, "使用中")
-            row = Adw.ActionRow(title=c.display_name, subtitle=f"{' ・ '.join(badges)}\n{persona}")
+            row = plain_row(Adw.ActionRow, c.display_name, f"{' ・ '.join(badges)}\n{persona}")
             row.add_suffix(button("選択", lambda cid=c.id: self._select(cid), valign=Gtk.Align.CENTER))
             row.add_suffix(button("編集", lambda cid=c.id: self.win.push(CharacterEditor(self.win, self.c, cid).page),
                                   valign=Gtk.Align.CENTER))

@@ -5,7 +5,7 @@ from gi.repository import Adw, Gtk
 from ..mcp import servers as sv
 from ..memory import routing
 from ..util import on_main, run_async
-from .common import button, clear, confirm, form_dialog, label, message, open_uri, page, vbox
+from .common import button, clear, confirm, form_dialog, label, message, open_uri, page, plain_row, vbox
 
 AUTH_LABELS = [(sv.NONE, "なし"), (sv.BEARER, "Bearerトークン"), (sv.OAUTH, "OAuth")]
 
@@ -56,7 +56,7 @@ class McpPage:
             badges.append("Notion")
         if routing.is_excluded_from_llm(s):
             badges.append("AIから使えない")
-        row = Adw.ActionRow(title=s.name + (f"  [{' / '.join(badges)}]" if badges else ""))
+        row = plain_row(Adw.ActionRow, s.name + (f"  [{' / '.join(badges)}]" if badges else ""))
         row._base = f"{s.url} ・ {dict(AUTH_LABELS)[s.auth]}"
         row.set_subtitle(row._base)
         self._rows[s.id] = row
@@ -121,7 +121,7 @@ class McpPage:
                 g = Adw.PreferencesGroup()
                 current = self.c.mcp_servers.get(s.id) or s
                 for name, desc in v:
-                    row = Adw.SwitchRow(title=name, subtitle=desc[:200], active=name not in current.disabled_tools)
+                    row = plain_row(Adw.SwitchRow, name, desc[:200], active=name not in current.disabled_tools)
                     row.connect("notify::active", lambda w, _p, n=name: run_async(
                         lambda: self.c.set_mcp_tool_enabled(s.id, n, w.get_active())))
                     g.add(row)

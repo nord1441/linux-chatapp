@@ -69,7 +69,7 @@ _CONFIRMED, _SKIPPED, _TRANSIENT = "CONFIRMED", "SKIPPED", "TRANSIENT"
 
 class BackupCatchUp:
     def __init__(self, writer, chats, characters, state_dao, config=None, pull_config=None, busy_session_ids=None,
-                 clock_ms=lambda: int(time.time() * 1000)):
+                 clock_ms=lambda: int(time.time() * 1000), on_checked=None):
         """busy_session_ids: callable() -> set of session ids whose reply is being generated (left alone this cycle).
         config (BackupConfig) is accepted for symmetry with BackupSync; the database comes as run()'s argument."""
         self._writer = writer
@@ -80,6 +80,7 @@ class BackupCatchUp:
         self._pull = pull_config or PullConfig()
         self._busy = busy_session_ids or (lambda: set())
         self._clock = clock_ms
+        self._on_checked = on_checked  # callable(epoch_ms) after a successful cycle (the caller persists it)
         self._status_lock = threading.Lock()
         self._status = PullStatus(None, 0)
         # pages not owned here whose import was refused, by the update time seen. In memory: one more read after a restart.
@@ -153,7 +154,13 @@ class BackupCatchUp:
             log("BackupCatchUp", f"import failed: {type(e).__name__}")
             self._set_status(dataclasses.replace(self.status(), failed=True))
             return CatchUpOutcome(set(), True)
-        self._set_status(PullStatus(self._clock(), importable, failed=False))
+        now = self._clock()
+        self._set_status(PullStatus(now, importable, failed=False))
+        if self._on_checked is not None:
+            try:
+                self._on_checked(now)
+            except Exception as e:  # noqa: BLE001
+                log("BackupCatchUp", f"last-checked callback failed: {type(e).__name__}")
         return CatchUpOutcome(confirmed, transient)
 
     def _pull_one(self, sid, db, row, budget):

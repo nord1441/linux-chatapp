@@ -12,6 +12,7 @@ from ..memory.tool_call import PERMANENT
 
 DB_INPUT_ERROR = "NotionのデータベースURLまたはIDを入力してください"
 DB_SAME_AS_MEMORY = "このデータベースは記憶用に使われています。バックアップ用には別のデータベースを指定してください"
+DB_CHECK_FAILED = "データベースを確認できませんでした。しばらくしてからもう一度お試しください"
 DB_SAME_AS_BACKUP = "このデータベースはバックアップ用に使われています。記憶用には別のデータベースを指定してください"
 PULL_FAILED = "他の端末の確認に失敗しました。次の確認でやり直します"
 PULL_NEVER = "まだ確認していません"

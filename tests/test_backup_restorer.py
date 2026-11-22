@@ -385,6 +385,19 @@ class WiringBase(unittest.TestCase):
         self.c.db.close()
         self.tmp.cleanup()
 
+    def attach_stub_controller(self):
+        class Signal:
+            def connect(self, _fn):
+                pass
+
+        class Stub:
+            turn_completed = Signal()
+
+            def busy_session_ids(self):
+                return set()
+
+        self.c.attach_chat_controller(Stub())
+
     def connect_notion(self):
         self.c.mcp_servers.save(McpServer("notion", "Notion", "https://mcp.notion.com/mcp", NONE), None)
 
@@ -512,6 +525,8 @@ class PollerWiring(WiringBase):
         self.assertEqual([], self.timers)
         self.c.backup_sync.request_sync = lambda: None
         self.c.start()
+        self.assertEqual([], self.cycles)  # not before the chat controller is attached
+        self.attach_stub_controller()
         self.assertEqual(1, len(self.cycles))  # enabled: one cycle at once
         self.cycles.pop()()
         self.assertEqual(1, len(self.timers))  # the next one is armed after it ended
@@ -522,6 +537,7 @@ class PollerWiring(WiringBase):
     def test_pull_off_still_polls_so_retries_are_re_run(self):
         self.c.backup_sync.request_sync = lambda: None
         self.c.start()
+        self.attach_stub_controller()
         self.assertEqual([], self.cycles)  # backup off
         self.c.settings.set_backup_pull_enabled(False)
         self.c.settings.set_backup_enabled(True)
@@ -534,14 +550,50 @@ class PollerWiring(WiringBase):
         self.c.settings.set_backup_enabled(True)
         self.c.backup_sync.request_sync = lambda: None
         self.c.start()
+        self.attach_stub_controller()
         self.cycles.pop()()
         self.assertEqual([1], calls)
 
-    def test_start_requests_one_sync(self):
+    def test_start_requests_one_sync_only_after_the_controller_is_attached(self):
         calls = []
+        self.c.settings.set_backup_enabled(True)
         self.c.backup_sync.request_sync = lambda: calls.append(1)
         self.c.start()
+        self.assertEqual([], calls)
+        self.assertEqual([], self.cycles)
+        self.assertEqual([], self.timers)
+        self.attach_stub_controller()
         self.assertEqual([1], calls)
+        self.assertEqual(1, len(self.cycles))
+        self.attach_stub_controller()  # a second attach never starts it again
+        self.assertEqual([1], calls)
+        self.assertEqual(1, len(self.cycles))
+
+    def test_attach_before_start_also_starts_exactly_once(self):
+        calls = []
+        self.c.backup_sync.request_sync = lambda: calls.append(1)
+        self.attach_stub_controller()
+        self.assertEqual([], calls)
+        self.c.start()
+        self.assertEqual([1], calls)
+
+    def test_turning_pull_on_requests_one_sync(self):
+        self.c.backup_sync.request_sync = lambda: None
+        self.c.start()
+        self.attach_stub_controller()
+        calls = []
+        self.c.backup_sync.request_sync = lambda: calls.append(1)
+        self.c.settings.set_backup_pull_enabled(False)
+        self.assertEqual([], calls)
+        self.c.settings.set_backup_pull_enabled(True)
+        self.assertEqual([1], calls)
+
+    def test_last_checked_time_is_persisted_after_a_successful_catch_up(self):
+        self.assertIsNone(self.c.settings.backup_last_checked_at())
+        self.c.backup_catchup._writer = FakeBackupWriter()
+        self.c.backup_catchup._clock = lambda: 4242
+        self.c.backup_catchup.run(HUB_DB)
+        self.assertEqual(4242, self.c.settings.backup_last_checked_at())
 
 
 class ControllerWiring(WiringBase):

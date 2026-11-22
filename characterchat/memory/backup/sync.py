@@ -134,6 +134,8 @@ class BackupSync:
             for sid in self._state.dirty_session_ids(self._config.notBefore(), self._key(db)):
                 if confirmed is not None and sid not in confirmed and self._has_page_in(sid, db):
                     continue
+                if self._db_changed(db):
+                    return RETRY
                 if not self._sync_one(sid, db):
                     retry = True
             return RETRY if retry else DONE
@@ -189,6 +191,12 @@ class BackupSync:
     def _key(db_id):
         return ids.normalize(db_id) or db_id
 
+    def _db_changed(self, db):
+        try:
+            return self._key(self._config.databaseId() or "") != self._key(db)
+        except Exception:
+            return False
+
     def _has_page_in(self, sid, db):
         """True when the session's page is in db (a session whose page is elsewhere gets a fresh page there)."""
         st = self._state.get(sid)
@@ -201,6 +209,10 @@ class BackupSync:
             self._sync_session(sid, db)
             return True
         except Exception as e:
+            if self._db_changed(db):
+                # the configured database changed while this pass ran on the old one: not this session's fault; it is
+                # copied to the new database by the next pass
+                return False
             try:
                 return self._failed(sid, e)
             except Exception:

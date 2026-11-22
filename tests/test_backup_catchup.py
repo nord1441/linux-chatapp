@@ -392,6 +392,16 @@ class PullTest(Base):
 
 
 class ImportFailureTest(Base):
+    def test_on_checked_is_called_only_after_a_successful_cycle(self):
+        seen = []
+        cu = BackupCatchUp(self.writer, self.chats, self.characters, self.dao, clock_ms=lambda: T0,
+                           on_checked=seen.append)
+        cu.run(DB)
+        self.assertEqual([T0], seen)
+        self.writer.listing = lambda cursor: (_ for _ in ()).throw(transient())
+        cu.run(DB)
+        self.assertEqual([T0], seen)
+
     def test_an_unexpected_import_error_fails_closed_and_shows_failed(self):
         """Like Android (the exception leaves run() and BackupSync fails closed): (set(), True), status failed."""
         p = self.new_page_id()

@@ -506,5 +506,36 @@ class SharesDataWithMemoryTest(unittest.TestCase):
         self.assertFalse(w.shares_data_with_memory("b" * 32))
 
 
+class SharesDataWithDatabaseTest(SharesDataWithMemoryTest):
+    def _w(self, infos):
+        from characterchat.memory.backup.writer import McpBackupWriter
+
+        class Provider:
+            def get(self, db, **kw):
+                return infos[db].get(db)
+
+        return McpBackupWriter(None, "n", Provider(), backup_database_id=lambda: None, memory_database_id=lambda: None,
+                               memory_info_provider=None)
+
+    def test_overlap_by_data_source_by_id_and_distinct(self):
+        b, m = "b" * 32, "a" * 32
+        w = self._w({m: self.Info(m, ["c" * 32]), b: self.Info(b, ["c" * 32])})
+        self.assertTrue(w.shares_data_with_database(m, b))
+        self.assertTrue(w.shares_data_with_database(b, m))  # both directions
+        self.assertTrue(w.shares_data_with_database(b.upper(), b))
+        w = self._w({m: self.Info(m, ["d" * 32]), b: self.Info(b, ["c" * 32])})
+        self.assertFalse(w.shares_data_with_database(m, b))
+        # the candidate is the backup's data source id itself
+        ds = "c" * 32
+        w = self._w({ds: self.Info(ds, [ds]), b: self.Info(b, [ds])})
+        self.assertTrue(w.shares_data_with_database(ds, b))
+
+    def test_unreadable_either_side_raises(self):
+        b, m = "b" * 32, "a" * 32
+        for infos in ({m: self.Info(m, fail=True), b: self.Info(b)}, {m: self.Info(m), b: self.Info(b, fail=True)}):
+            with self.assertRaises(Exception):
+                self._w(infos).shares_data_with_database(m, b)
+
+
 if __name__ == "__main__":
     unittest.main()

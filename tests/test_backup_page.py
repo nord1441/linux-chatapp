@@ -16,6 +16,7 @@ from characterchat.memory.backup import restorer  # noqa: E402
 from characterchat.memory.backup.writer import SAME_AS_MEMORY, BackupError, BackupSessionSummary  # noqa: E402
 from characterchat.memory.tool_call import TRANSIENT  # noqa: E402
 from characterchat.ui import backup_logic  # noqa: E402
+from characterchat.ui import common
 from characterchat.ui import backup_page, notion_page, restore_page  # noqa: E402
 
 A, B = "a" * 32, "b" * 32
@@ -60,6 +61,17 @@ class FakeWriter:
 
     def ensure_database_properties(self, db):
         self.ensured.append(db)
+
+
+class FakeOverlap:
+    def __init__(self, overlap=False, error=None):
+        self.overlap, self.error, self.calls = overlap, error, []
+
+    def shares_data_with_database(self, candidate, other):
+        self.calls.append((candidate, other))
+        if self.error:
+            raise self.error
+        return self.overlap
 
 
 def texts(w):
@@ -201,10 +213,92 @@ class BackupPagesTest(unittest.TestCase):
         p._submit()
         self.assertIsNone(self.c.settings.notion_database_id())
         self.assertEqual(len(self.win.toasts), 1)
+        self.use_writer(FakeOverlap(False))
         p.db_entry.set_text(A)
         with mock.patch.object(p, "_run_ensure"):
             p._submit()
         self.assertEqual(self.c.settings.notion_database_id(), A)
+
+    def use_writer(self, w):
+        self.c.current_backup_writer = lambda: w
+
+    def memory_submit(self, writer, text=A):
+        p = notion_page.NotionPage(self.win, self.c)
+        self.use_writer(writer)
+        p.db_entry.set_text(text)
+        with mock.patch.object(p, "_run_ensure") as ensure:
+            p._submit()
+        return p, ensure
+
+    def test_notion_page_refuses_a_database_overlapping_the_backup(self):
+        self.c.settings.set_backup_database_id(B)
+        w = FakeOverlap(True)
+        _p, ensure = self.memory_submit(w)
+        self.assertEqual([(A, B)], w.calls)
+        self.assertIsNone(self.c.settings.notion_database_id())
+        ensure.assert_not_called()
+        self.assertEqual([backup_logic.DB_SAME_AS_BACKUP], self.win.toasts)
+
+    def test_notion_page_saves_nothing_when_the_check_cannot_be_made(self):
+        self.c.settings.set_backup_database_id(B)
+        _p, ensure = self.memory_submit(FakeOverlap(error=BackupError(TRANSIENT, "x")))
+        self.assertIsNone(self.c.settings.notion_database_id())
+        ensure.assert_not_called()
+        self.assertEqual([backup_logic.DB_CHECK_FAILED], self.win.toasts)
+        self.win.toasts.clear()
+        self.c.current_backup_writer = lambda: None  # Notion not connected
+        p = notion_page.NotionPage(self.win, self.c)
+        p.db_entry.set_text(A)
+        p._submit()
+        self.assertIsNone(self.c.settings.notion_database_id())
+        self.assertEqual([backup_logic.DB_CHECK_FAILED], self.win.toasts)
+
+    def test_notion_page_without_a_backup_database_needs_no_check(self):
+        w = FakeOverlap(True)
+        _p, ensure = self.memory_submit(w)
+        self.assertEqual([], w.calls)
+        self.assertEqual(A, self.c.settings.notion_database_id())
+        ensure.assert_called_once()
+
+    def test_notion_page_ignores_a_second_submit_while_checking(self):
+        self.c.settings.set_backup_database_id(B)
+        p = notion_page.NotionPage(self.win, self.c)
+        w = FakeOverlap(False)
+        self.use_writer(w)
+        p.db_entry.set_text(A)
+        p._submitting = True
+        p._submit()
+        self.assertEqual([], w.calls)
+
+    def test_untrusted_titles_do_not_become_markup(self):
+        evil = "<span size='99999'>a&b</span>"
+        row = common.plain_row(Adw.ActionRow, evil, evil)
+        self.assertFalse(row.get_use_markup())
+        self.assertEqual(evil, row.get_title())
+        self.assertEqual(evil, row.get_subtitle())
+        cid = self.c.characters.save(Character(0, evil, None, "x", (), {}))
+        s = BackupSessionSummary("p" * 32, "sid", evil, evil, 3, 1_700_000_000_000, 1)
+
+        class Fake:
+            def list(self, cursor):
+                return [restorer.RestoreCandidate(s, False, [cid])], None
+
+        self.c.backup_restorer = Fake()
+        p = restore_page.RestorePage(self.win, self.c)
+        found = []
+
+        def walk(w):
+            c = w.get_first_child()
+            while c is not None:
+                if isinstance(c, Adw.ActionRow):
+                    found.append(c)
+                walk(c)
+                c = c.get_next_sibling()
+
+        walk(p.box)
+        self.assertTrue(found)
+        self.assertTrue(all(not r.get_use_markup() for r in found))
+        self.assertEqual(evil, found[0].get_title())
 
     def test_restore_page_lists_and_marks(self):
         cid = self.c.characters.save(Character(0, "ミク", None, "x", (), {}))

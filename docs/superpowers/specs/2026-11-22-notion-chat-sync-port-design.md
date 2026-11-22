@@ -32,7 +32,7 @@ Android 版と Linux 版は**同じバックアップDBを共有して相互に�
 ## 変えない・やらないこと
 
 - 新しい Notion ツールは足さない。固定の許可リスト（`notion-create-pages` `notion-update-page` `notion-fetch` `notion-query-data-sources` `notion-update-data-source`）だけ。AI のツール定義（`llm_tool_host`）にバックアップDBは出さない。
-- 写真は同期しない（`[写真N枚]` の印のみ）。性格設定は入れない（キャラ名だけ）。
+- 写真はバックアップに含めない（入力した文章だけ）。Android 版の実装と同じ。性格設定は入れない（キャラ名だけ）。
 - 閉じている間の取得、通知、プッシュは作らない。
 - Linux 版には音声モードがないので、音声関連の配線はない。
 

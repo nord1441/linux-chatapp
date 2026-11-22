@@ -203,8 +203,10 @@ class AppContainer:
                 self.on_notion_auth_changed()
         if key in _WRITER_KEYS:
             self._invalidate_backup_writer()
-        if key == "backup.enabled" and self._started:
+        if key == "backup.enabled" and self._backup_started:
             self.backup_poller.set_enabled(self.settings.backup_enabled())
+        if key == "backup.pullEnabled" and self._backup_started and self.settings.backup_pull_enabled():
+            self._request_backup_sync()  # turning pull back on checks at once
 
     def on_notion_auth_changed(self):
         with self._route_lock:
@@ -217,6 +219,8 @@ class AppContainer:
 
     def _init_backup(self, timer_factory, runner):
         self._started = False
+        self._controller_attached = False
+        self._backup_started = False
         self._busy_fn = lambda: set()
         self._backup_lock = threading.Lock()
         self._backup_writer = None  # (NotionAccess, McpBackupWriter) for the current access
@@ -226,7 +230,8 @@ class AppContainer:
                                           pull_enabled=self.settings.backup_pull_enabled)
         self._backup_writer_proxy = _CurrentBackupWriter(self)
         self.backup_catchup = BackupCatchUp(self._backup_writer_proxy, self.chats, self.characters, self.backup_state,
-                                            self.backup_config, busy_session_ids=lambda: self._busy_fn())
+                                            self.backup_config, busy_session_ids=lambda: self._busy_fn(),
+                                            on_checked=self._persist_last_checked)
         self.backup_sync = BackupSync(self._backup_writer_proxy, self.chats, self.backup_state, self.backup_config,
                                       catch_up=self.backup_catchup, character_name=self._character_name)
         # the cycle is sync_all (it runs the catch-up itself, under its lock, when pull is on); late-bound so the
@@ -293,9 +298,32 @@ class AppContainer:
         """The chat controller (made by the window, not here) tells the catch-up which sessions to leave alone."""
         self._busy_fn = fn or (lambda: set())
 
+    def _persist_last_checked(self, epoch_ms):
+        try:
+            self.settings.set_backup_last_checked_at(epoch_ms)
+        except Exception as e:  # noqa: BLE001
+            log("AppContainer", f"last-checked save failed: {type(e).__name__}")
+
+    def _request_backup_sync(self):
+        try:
+            self.backup_sync.request_sync()
+        except Exception as e:  # noqa: BLE001
+            log("AppContainer", f"backup request failed: {type(e).__name__}")
+
     def attach_chat_controller(self, controller):
         self.set_busy_session_ids(controller.busy_session_ids)
         controller.turn_completed.connect(self._on_turn_completed)
+        self._controller_attached = True
+        self._maybe_start_backup()
+
+    def _maybe_start_backup(self):
+        """The poller and the first sync begin only once the app is started AND the chat controller is attached, so
+        the first pull already knows which conversations are busy (once)."""
+        if self._backup_started or not (self._started and self._controller_attached):
+            return
+        self._backup_started = True
+        self.backup_poller.set_enabled(self.settings.backup_enabled())
+        self.backup_sync.request_sync()
 
     def _on_turn_completed(self, _session_id):
         try:
@@ -317,8 +345,7 @@ class AppContainer:
 
         threading.Thread(target=work, daemon=True).start()
         self._started = True
-        self.backup_poller.set_enabled(self.settings.backup_enabled())
-        self.backup_sync.request_sync()
+        self._maybe_start_backup()
 
     # ---- notion / mcp settings support (blocking: call off the UI thread) ---------------------------------------
 

@@ -16,7 +16,8 @@ from . import backup_logic as bl
 from .common import button, clear, page, vbox
 
 SWITCH_OFF_HINT = "先に下でバックアップ用データベースを保存して確認してください"
-PULL_INFO = "他の端末で進んだ会話を、アプリを開いている間は約20秒おき、閉じている間は約15分おきに確認して取り込みます。"
+PULL_INFO = ("他の端末で進んだ会話を取り込みます。ウィンドウがアクティブな間は約20秒おき、アクティブでない間は約15分おき、"
+             "アプリを閉じている間は確認しません。")
 PULL_OFF_HINT = "バックアップをオンにすると使えます"
 
 

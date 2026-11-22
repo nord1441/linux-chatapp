@@ -11,7 +11,7 @@ from ..memory.backup.restorer import CharacterRequired
 from ..memory.tool_call import PERMANENT, TRANSIENT
 from ..util import run_async
 from . import backup_logic as bl
-from .common import button, clear, label, page, vbox
+from .common import button, clear, plain_row, label, page, vbox
 
 
 class RestorePage:
@@ -68,8 +68,8 @@ class RestorePage:
             group = Adw.PreferencesGroup()
             for cand in self.items:
                 s = cand.summary
-                row = Adw.ActionRow(title=s.title or "（無題）", subtitle=f"{s.character_name}\n{bl.entry_meta(s)}",
-                                    activatable=not cand.already_imported)
+                row = plain_row(Adw.ActionRow, s.title or "（無題）", f"{s.character_name}\n{bl.entry_meta(s)}",
+                                activatable=not cand.already_imported)
                 if cand.already_imported:
                     row.add_suffix(label("取り込み済み", "dim-label", wrap=False))
                 else:

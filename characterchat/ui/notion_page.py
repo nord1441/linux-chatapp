@@ -25,6 +25,7 @@ class NotionPage:
         self.db_status = None
         self.connection = None
         self.connecting = False
+        self._submitting = False
         self._listeners = [
             container.db.changed.connect(lambda t: on_main(self.refresh) if t in ("pending_ops", "mcp_servers") else None),
             container.settings.changed.connect(lambda k: on_main(self.refresh) if k == "notion.databaseId" else None),
@@ -163,14 +164,47 @@ class NotionPage:
         confirm(self.win, "Notionからログアウトしますか？", "ログアウトすると、会話の記録と記憶の検索ができなくなります。", "ログアウト", ok)
 
     def _submit(self):
+        if self._submitting or self.db_status == "CHECKING":  # one check at a time (also the entry-activated path)
+            return
         raw = self.db_entry.get_text()
-        ok, msg = backup_logic.validate_memory_database(raw, self.c.settings.backup_database_id())
+        backup_db = self.c.settings.backup_database_id()
+        ok, msg = backup_logic.validate_memory_database(raw, backup_db)
         if not ok:  # not a database id, or the chat backup database (the two must stay apart)
             self.win.toast(msg)
             return
         pid = ids.normalize(raw)
-        self.c.settings.set_notion_database_id(pid)
-        self._run_ensure(pid)
+        if not (backup_db or "").strip():
+            self.c.settings.set_notion_database_id(pid)
+            self._run_ensure(pid)
+            return
+        # a backup database exists: it must share no database / data-source id with the candidate (BEFORE saving;
+        # fail closed: if either cannot be read nothing is saved)
+        self._submitting = True
+
+        def work():
+            w = self.c.current_backup_writer()
+            if w is None:
+                return "UNKNOWN"
+            try:
+                if w.shares_data_with_database(pid, backup_db):
+                    return "OVERLAP"
+            except Exception:  # noqa: BLE001 - only "could not check" is kept
+                return "UNKNOWN"
+            self.c.settings.set_notion_database_id(pid)
+            return "SAVED"
+
+        def done(r):
+            self._submitting = False
+            if r == "SAVED":
+                self._run_ensure(pid)
+            else:
+                self.win.toast(backup_logic.DB_SAME_AS_BACKUP if r == "OVERLAP" else backup_logic.DB_CHECK_FAILED)
+
+        def fail(_e):
+            self._submitting = False
+            self.win.toast(backup_logic.DB_CHECK_FAILED)
+
+        run_async(work, done, fail)
 
     def _recheck(self):
         db = self.c.settings.notion_database_id()

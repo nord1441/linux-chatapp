@@ -82,5 +82,52 @@ class DbUpgradeTest(unittest.TestCase):
         self.assertEqual(db.scalar("SELECT COUNT(*) FROM attachments"), 0)
 
 
+    def make_big_legacy(self, n=400):
+        self.make_legacy()
+        conn = sqlite3.connect(self.path)
+        conn.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, title) VALUES (1, 11, 21, 'two')")
+        conn.executemany("INSERT INTO messages (sessionId, role, text, createdAt) VALUES (?, 'user', ?, ?)",
+                         [(1 + i % 2, f"m{i}", 100 + i) for i in range(n)])
+        conn.commit()
+        conn.close()
+
+    def seqs(self):
+        conn = sqlite3.connect(self.path)
+        try:
+            return conn.execute("SELECT id, seq FROM messages ORDER BY id").fetchall(), \
+                conn.execute("SELECT syncId FROM sessions ORDER BY id").fetchall()
+        finally:
+            conn.close()
+
+    def test_backfill_of_a_big_legacy_history_is_complete_and_idempotent(self):
+        self.make_big_legacy()
+        Database(self.path)
+        first = self.seqs()
+        self.assertTrue(all(s is not None for _, s in first[0]))
+        self.assertEqual(len({s[0] for s in first[1]}), 2)
+        self.assertTrue(all(s[0] for s in first[1]))
+        for sid in (1, 2):
+            conn = sqlite3.connect(self.path)
+            got = [r[0] for r in conn.execute("SELECT seq FROM messages WHERE sessionId = ? ORDER BY createdAt, id", (sid,))]
+            conn.close()
+            self.assertEqual(list(range(len(got))), got)
+        Database(self.path)
+        self.assertEqual(first, self.seqs())
+
+    def test_a_failure_midway_leaves_no_partial_backfill(self):
+        self.make_big_legacy()
+        conn = sqlite3.connect(self.path)
+        conn.execute("ALTER TABLE messages ADD COLUMN seq INTEGER")
+        conn.execute("CREATE TRIGGER boom BEFORE UPDATE OF seq ON messages WHEN NEW.id = 300 "
+                     "BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(sqlite3.Error):
+            Database(self.path)
+        rows, syncs = self.seqs()
+        self.assertTrue(all(s is None for _, s in rows))
+        self.assertTrue(all(s[0] is None for s in syncs))
+
+
 if __name__ == "__main__":
     unittest.main()

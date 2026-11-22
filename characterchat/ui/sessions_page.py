@@ -5,7 +5,7 @@ from datetime import datetime
 from gi.repository import Adw, Gtk
 
 from ..util import on_main
-from .common import button, clear, confirm, label, page, vbox
+from .common import button, clear, plain_row, confirm, label, page, vbox
 
 
 def _fmt(ms):
@@ -38,8 +38,9 @@ class SessionsPage:
         group = Adw.PreferencesGroup(title="会話の履歴")
         for s in sessions:
             name = chars.get(s.character_id)
-            row = Adw.ActionRow(title=(s.title or "（無題）") + ("（分岐）" if s.branched_from_session_id else ""), activatable=True,
-                                subtitle=f"{name or '（削除されたキャラクター）'}\n開始 {_fmt(s.started_at)} ・ 最終 {_fmt(s.last_activity_at)}")
+            row = plain_row(Adw.ActionRow, (s.title or "（無題）") + ("（分岐）" if s.branched_from_session_id else ""),
+                            f"{name or '（削除されたキャラクター）'}\n開始 {_fmt(s.started_at)} ・ 最終 {_fmt(s.last_activity_at)}",
+                            activatable=True)
             if s.id == self.ctl.state.session_id:
                 row.add_suffix(label("表示中の会話", "accent", wrap=False))
             if s.notion_page_id:

@@ -118,15 +118,22 @@ class Database:
         have_m = {r["name"] for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "seq" not in have_m:
             self._conn.execute("ALTER TABLE messages ADD COLUMN seq INTEGER")
-        # backfill (rows that already have a value are left alone)
-        for r in self._conn.execute("SELECT id FROM sessions WHERE syncId IS NULL").fetchall():
-            self._conn.execute("UPDATE sessions SET syncId = ? WHERE id = ?", (str(uuid.uuid4()), r["id"]))
-        for r in self._conn.execute("SELECT DISTINCT sessionId FROM messages WHERE seq IS NULL").fetchall():
-            sid = r["sessionId"]
-            nxt = self._conn.execute("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE sessionId = ?", (sid,)).fetchone()[0]
-            for i, m in enumerate(self._conn.execute(
-                    "SELECT id FROM messages WHERE sessionId = ? AND seq IS NULL ORDER BY createdAt, id", (sid,)).fetchall()):
-                self._conn.execute("UPDATE messages SET seq = ? WHERE id = ?", (nxt + i, m["id"]))
+        # backfill (rows that already have a value are left alone): one transaction, so a big history is fast and a
+        # failure leaves nothing half-done
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for r in self._conn.execute("SELECT id FROM sessions WHERE syncId IS NULL").fetchall():
+                self._conn.execute("UPDATE sessions SET syncId = ? WHERE id = ?", (str(uuid.uuid4()), r["id"]))
+            for r in self._conn.execute("SELECT DISTINCT sessionId FROM messages WHERE seq IS NULL").fetchall():
+                sid = r["sessionId"]
+                nxt = self._conn.execute("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE sessionId = ?", (sid,)).fetchone()[0]
+                for i, m in enumerate(self._conn.execute(
+                        "SELECT id FROM messages WHERE sessionId = ? AND seq IS NULL ORDER BY createdAt, id", (sid,)).fetchall()):
+                    self._conn.execute("UPDATE messages SET seq = ? WHERE id = ?", (nxt + i, m["id"]))
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS index_sessions_syncId ON sessions(syncId) WHERE syncId IS NOT NULL")
 
     def query(self, sql, args=()):
