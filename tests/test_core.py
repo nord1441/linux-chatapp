@@ -81,6 +81,36 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(ev[0], ("emotion", "joy"))
         self.assertEqual(ev[-1], ("complete", "やあ！", "joy"))
 
+    def test_every_request_carries_the_current_date_from_the_clock(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        llm = FakeLlm([[TextDelta("[emotion:joy]やあ"), Done()]])
+        fixed = datetime(2026, 11, 14, 14, 5, tzinfo=ZoneInfo("Asia/Tokyo"))  # a Saturday
+        list(ChatEngine(lambda: llm, FakeTools(), now=lambda: fixed).send(CHAR, [], "hi", "m"))
+        system = llm.requests[0].system
+        for want in ("2026年11月14日", "土曜日", "14時05分", "Asia/Tokyo", "UTC+09:00", "2026-11-14T14:05+09:00", "推測しない"):
+            self.assertIn(want, system)
+
+    def test_the_date_is_read_at_the_start_of_each_turn(self):
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        llm = FakeLlm([[TextDelta("[emotion:joy]a"), Done()], [TextDelta("[emotion:joy]b"), Done()]])
+        t = [datetime(2026, 11, 14, 23, 59, tzinfo=ZoneInfo("Asia/Tokyo"))]
+        eng = ChatEngine(lambda: llm, FakeTools(), now=lambda: t[0])
+        list(eng.send(CHAR, [], "x", "m"))
+        t[0] += timedelta(minutes=2)
+        list(eng.send(CHAR, [], "y", "m"))
+        self.assertIn("14日", llm.requests[0].system)
+        self.assertIn("15日", llm.requests[1].system)
+
+    def test_notion_date_instruction_only_with_notion(self):
+        from datetime import datetime, timezone
+        from characterchat.chat import prompt
+        now = datetime(2026, 11, 14, 5, 5, tzinfo=timezone.utc)
+        self.assertIn("UTC+00:00", prompt.system(CHAR, None, False, now))
+        self.assertIn("日付プロパティ", prompt.system(CHAR, DB, True, now))
+        self.assertNotIn("日付プロパティ", prompt.system(CHAR, None, True, now))
+
     def test_tool_round(self):
         tools = FakeTools()
         llm = FakeLlm([[ToolCall("c1", "s__t", "{}"), Done()], [TextDelta("[emotion:sad]答え"), Done()]])
