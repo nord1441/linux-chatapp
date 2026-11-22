@@ -5,9 +5,11 @@ import time
 from dataclasses import dataclass
 
 import base64
+import uuid
 
 from ..llm.types import Assistant, LlmImage, User
 from ..memory import ids as notion_ids
+from ..data.db import BackupState, BackupStateDao
 from .attachments import AttachmentRow, NewAttachment
 from .photo_text import placeholder
 
@@ -30,6 +32,8 @@ class SessionRow:
     notion_page_id: str
     title: str
     branched_from_session_id: int = None
+    sync_id: str = None
+    restored_from_sync_id: str = None
 
 
 @dataclass(frozen=True)
@@ -42,16 +46,17 @@ class MessageRow:
     created_at: int
     llm_label: str = None
     attachments: tuple = ()
+    seq: int = None
 
 
 def _session(r):
     return SessionRow(r["id"], r["characterId"], r["startedAt"], r["lastActivityAt"], r["notionPageId"], r["title"],
-                      r["branchedFromSessionId"])
+                      r["branchedFromSessionId"], r["syncId"], r["restoredFromSyncId"])
 
 
 def _message(r, attachments=()):
     return MessageRow(r["id"], r["sessionId"], r["role"], r["text"], r["emotion"], r["createdAt"], r["llmLabel"],
-                      tuple(attachments))
+                      tuple(attachments), r["seq"])
 
 
 PendingTurn = namedtuple("PendingTurn", "history texts photos")
@@ -63,9 +68,10 @@ class ChatRepository:
         self.files = files
 
     def start_session(self, character_id, now):
-        cur = self.db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title) VALUES (?,?,?,NULL,'')",
-                              (character_id, now, now), table="sessions")
-        return SessionRow(cur.lastrowid, character_id, now, now, None, "")
+        sync_id = str(uuid.uuid4())
+        cur = self.db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, syncId) "
+                              "VALUES (?,?,?,NULL,'',?)", (character_id, now, now, sync_id), table="sessions")
+        return SessionRow(cur.lastrowid, character_id, now, now, None, "", None, sync_id)
 
     def append(self, session_id, role, text, emotion, now, llm_label=None, attachments=()):
         """Appends (with its photos, in one transaction) and bumps lastActivityAt; ignored for unknown or locally deleted sessions."""
@@ -75,8 +81,9 @@ class ChatRepository:
         def tx(db):
             n = db.execute("UPDATE sessions SET lastActivityAt = ? WHERE id = ? AND deletedLocally = 0", (now, session_id)).rowcount
             if n:
-                mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel) VALUES (?,?,?,?,?,?)",
-                                 (session_id, role, text, emotion, now, llm_label)).lastrowid
+                seq = db.scalar("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE sessionId = ?", (session_id,))
+                mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel, seq) VALUES (?,?,?,?,?,?,?)",
+                                 (session_id, role, text, emotion, now, llm_label, seq)).lastrowid
                 for i, a in enumerate(attachments):
                     db.execute("INSERT INTO attachments (messageId, ordinal, path, mimeType, width, height) VALUES (?,?,?,?,?,?)",
                                (mid, i, a.path, a.mime_type, a.width, a.height))
@@ -133,11 +140,12 @@ class ChatRepository:
 
             def tx(db):
                 sid = db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, "
-                                 "branchedFromSessionId, branchedFromMessageId) VALUES (?,?,?,NULL,?,?,?)",
-                                 (source.character_id, now, now, source.title, source_session_id, at_message_id)).lastrowid
-                for m, text, atts in rows:
-                    mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel) VALUES (?,?,?,?,?,?)",
-                                     (sid, m.role, text, m.emotion, m.created_at, m.llm_label)).lastrowid
+                                 "branchedFromSessionId, branchedFromMessageId, syncId) VALUES (?,?,?,NULL,?,?,?,?)",
+                                 (source.character_id, now, now, source.title, source_session_id, at_message_id,
+                                  str(uuid.uuid4()))).lastrowid
+                for seq, (m, text, atts) in enumerate(rows):
+                    mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel, seq) VALUES (?,?,?,?,?,?,?)",
+                                     (sid, m.role, text, m.emotion, m.created_at, m.llm_label, seq)).lastrowid
                     for i, a in enumerate(atts):
                         db.execute("INSERT INTO attachments (messageId, ordinal, path, mimeType, width, height) VALUES (?,?,?,?,?,?)",
                                    (mid, i, a.path, a.mime_type, a.width, a.height))
@@ -150,6 +158,141 @@ class ChatRepository:
             if not committed:
                 for name in copied:
                     self.files.delete(name)
+
+    def has_sync_id(self, sync_id):
+        """True when a session (deleted ones included) carries sync_id as its own or its restored-from id."""
+        return bool(self.db.scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE syncId = ? OR restoredFromSyncId = ?)", (sync_id, sync_id)))
+
+    @staticmethod
+    def _check_roles(lines):
+        if any(l.role not in ("user", "assistant") for l in lines):
+            raise ValueError("role must be user|assistant")
+
+    @staticmethod
+    def _insert_line(db, sid, l):
+        db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel, seq) VALUES (?,?,?,?,?,?,?)",
+                   (sid, l.role, l.text, l.emotion, l.created_at, l.llm_label, l.seq))
+
+    def import_synced(self, sync_id, character_id, title, started_at, lines, page_id, database_id):
+        """A session taken over from a backup page: its lines (seq 0.. contiguous) and its backup_state (writtenSeq = last
+        seq), all or nothing, no photos. ValueError for a bad role or non-contiguous seq. None, changing nothing, when
+        sync_id is already here (own, restored-from or deleted): two imports of the same conversation cannot both win."""
+        lines = list(lines)
+        self._check_roles(lines)
+        if [l.seq for l in lines] != list(range(len(lines))):
+            raise ValueError("seq must be 0.. contiguous")
+        last = max((l.created_at for l in lines), default=started_at)
+
+        def tx(db):
+            if db.scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE syncId = ? OR restoredFromSyncId = ?)", (sync_id, sync_id)):
+                return None
+            sid = db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, syncId) "
+                             "VALUES (?,?,?,NULL,?,?)", (character_id, started_at, last, title, sync_id)).lastrowid
+            for l in lines:
+                self._insert_line(db, sid, l)
+            BackupStateDao.upsert_in(db, BackupState(sid, page_id, database_id, written_seq=len(lines) - 1))
+            return sid
+
+        sid = self.db.transaction(tx, tables=("sessions", "messages", "backup_state"))
+        return None if sid is None else self.get(sid)
+
+    def append_pulled(self, session_id, lines):
+        """Appends lines the page is ahead by (seq must continue the session's own, contiguously) and moves writtenSeq
+        with them, so they are never written back. ValueError (nothing changes) for a bad role/seq or a session that is
+        gone or has no backup_state."""
+        lines = list(lines)
+        self._check_roles(lines)
+
+        def tx(db):
+            if db.scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ? AND deletedLocally = 0)", (session_id,)) != 1:
+                raise ValueError(f"No such session {session_id}")
+            st = BackupStateDao(db).get(session_id)
+            if st is None:
+                raise ValueError(f"Session {session_id} has no backup state")
+            nxt = db.scalar("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE sessionId = ?", (session_id,))
+            if [l.seq for l in lines] != list(range(nxt, nxt + len(lines))):
+                raise ValueError(f"seq must continue at {nxt} contiguously")
+            if not lines:
+                return
+            for l in lines:
+                self._insert_line(db, session_id, l)
+            db.execute("UPDATE sessions SET lastActivityAt = MAX(lastActivityAt, ?) WHERE id = ?",
+                       (max(l.created_at for l in lines), session_id))
+            BackupStateDao.upsert_in(db, BackupState(**{**st.__dict__, "written_seq": max(st.written_seq, lines[-1].seq)}))
+
+        self.db.transaction(tx, tables=("sessions", "messages", "backup_state"))
+
+    def diverge_to_branch(self, session_id, k, page_tail):
+        """This device wrote second and the page holds other lines from seq k on. The whole local history becomes a new
+        branch session (new sync_id, photos copied to new files, no page yet); the original follows the page: its
+        messages from seq k are replaced by page_tail (seq k.. contiguous) and writtenSeq follows. The ONLY place where
+        history is not append-only. The removed tail's own photo files go after the commit. ValueError for an unknown
+        session, bad k/seq/role."""
+        page_tail = list(page_tail)
+        self._check_roles(page_tail)
+        source = self.live_session(session_id)
+        if source is None:
+            raise ValueError(f"No such session {session_id}")
+        msgs = self.messages(session_id)
+        if [m.seq for m in msgs] != list(range(len(msgs))) or not 0 <= k <= len(msgs):
+            raise ValueError("bad divergence point")
+        if [l.seq for l in page_tail] != list(range(k, k + len(page_tail))):
+            raise ValueError("page tail must continue at k contiguously")
+        tail_paths = [a.path for m in msgs[k:] for a in m.attachments]
+        now = now_ms()
+        copied = []
+        committed = False
+        try:
+            rows = []
+            for m in msgs:
+                atts = []
+                for a in m.attachments:
+                    try:
+                        name = self.files.copy(a.path)
+                    except (OSError, ValueError):
+                        continue
+                    copied.append(name)
+                    atts.append(NewAttachment(name, a.mime_type, a.width, a.height))
+                text = placeholder(len(m.attachments), m.text) if (m.attachments and not atts) else m.text
+                rows.append((m, text, atts))
+
+            def tx(db):
+                st = BackupStateDao(db).get(session_id)
+                if st is None:
+                    raise ValueError(f"Session {session_id} has no backup state")
+                bid = db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, "
+                                 "branchedFromSessionId, syncId) VALUES (?,?,?,NULL,?,?,?)",
+                                 (source.character_id, now, now, source.title, session_id, str(uuid.uuid4()))).lastrowid
+                for seq, (m, text, atts) in enumerate(rows):
+                    mid = db.execute("INSERT INTO messages (sessionId, role, text, emotion, createdAt, llmLabel, seq) VALUES (?,?,?,?,?,?,?)",
+                                     (bid, m.role, text, m.emotion, m.created_at, m.llm_label, seq)).lastrowid
+                    for i, a in enumerate(atts):
+                        db.execute("INSERT INTO attachments (messageId, ordinal, path, mimeType, width, height) VALUES (?,?,?,?,?,?)",
+                                   (mid, i, a.path, a.mime_type, a.width, a.height))
+                db.execute("DELETE FROM messages WHERE sessionId = ? AND seq >= ?", (session_id, k))
+                for l in page_tail:
+                    self._insert_line(db, session_id, l)
+                if page_tail:
+                    db.execute("UPDATE sessions SET lastActivityAt = MAX(lastActivityAt, ?) WHERE id = ?",
+                               (max(l.created_at for l in page_tail), session_id))
+                BackupStateDao.upsert_in(db, BackupState(**{**st.__dict__, "written_seq": k + len(page_tail) - 1}))
+                return bid
+
+            bid = self.db.transaction(tx, tables=("sessions", "messages", "backup_state"))
+            committed = True
+        finally:
+            if not committed:
+                for name in copied:
+                    try:
+                        self.files.delete(name)
+                    except (OSError, ValueError):
+                        pass
+        for p in tail_paths:
+            try:
+                self.files.delete(p)
+            except (OSError, ValueError):
+                pass
+        return self.get(bid)
 
     def copy_attachments_for_draft(self, message_id):
         """Duplicates the photos of a message into new files for an edit draft; files that are gone are skipped."""
