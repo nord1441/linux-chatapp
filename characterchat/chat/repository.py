@@ -1,5 +1,6 @@
 """Chat sessions and messages. Only user/assistant final texts are stored (tool turns are not)."""
 
+from collections import namedtuple
 import time
 from dataclasses import dataclass
 
@@ -51,6 +52,9 @@ def _session(r):
 def _message(r, attachments=()):
     return MessageRow(r["id"], r["sessionId"], r["role"], r["text"], r["emotion"], r["createdAt"], r["llmLabel"],
                       tuple(attachments))
+
+
+PendingTurn = namedtuple("PendingTurn", "history texts photos")
 
 
 class ChatRepository:
@@ -211,9 +215,25 @@ class ChatRepository:
 
     def to_history(self, session_id, images_allowed=False, recent_image_turns=2):
         """Real images go only to the last recent_image_turns user messages (and only when images_allowed); every other
-        photo, and any photo whose file is gone, becomes a "[写真N枚]" text placeholder."""
-        out = []
+        photo, and any photo whose file is gone, becomes a "[写真N枚]" text placeholder. User messages that follow each
+        other (sent while a reply was pending) are merged: not every provider accepts two user messages in a row."""
+        return self._history_of(self.messages(session_id), images_allowed, recent_image_turns)
+
+    def history_and_pending(self, session_id, images_allowed=False, recent_image_turns=2):
+        """Splits a session into the history before its trailing user messages (not answered yet) and those messages'
+        texts and photos, oldest first. Used to carry on a delayed reply after the app was restarted."""
         msgs = self.messages(session_id)
+        n = 0
+        while n < len(msgs) and msgs[len(msgs) - 1 - n].role == "user":
+            n += 1
+        pending = msgs[len(msgs) - n:]
+        return PendingTurn(
+            history=self._history_of(msgs[:len(msgs) - n], images_allowed, recent_image_turns),
+            texts=[m.text for m in pending],
+            photos=[NewAttachment(a.path, a.mime_type, a.width, a.height) for m in pending for a in m.attachments])
+
+    def _history_of(self, msgs, images_allowed, recent_image_turns):
+        out = []
         recent = set()
         if images_allowed and recent_image_turns > 0:
             recent = {m.id for m in [x for x in msgs if x.role == "user"][-recent_image_turns:]}
@@ -222,9 +242,14 @@ class ChatRepository:
                 images = self.load_images([NewAttachment(a.path, a.mime_type, a.width, a.height) for a in m.attachments]) \
                     if m.id in recent else []
                 if m.attachments and not images:
-                    out.append(User(placeholder(len(m.attachments), m.text)))
+                    user = User(placeholder(len(m.attachments), m.text))
                 else:
-                    out.append(User(m.text, tuple(images)))
+                    user = User(m.text, tuple(images))
+                if out and isinstance(out[-1], User):
+                    last = out[-1]
+                    out[-1] = User(last.text + "\n" + user.text, tuple(last.images) + tuple(user.images))
+                else:
+                    out.append(user)
             elif m.role == "assistant":
                 # The stored text is untagged; the LLM history shows the tag so the model keeps using it.
                 out.append(Assistant((f"[emotion:{m.emotion}]" if m.emotion else "") + m.text, ()))
