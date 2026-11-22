@@ -233,12 +233,12 @@ class ChatRepository:
         source = self.live_session(session_id)
         if source is None:
             raise ValueError(f"No such session {session_id}")
-        msgs = self.messages(session_id)
+        msgs = sorted(self.messages(session_id), key=lambda m: (m.seq is None, m.seq))  # by seq, not createdAt
         if [m.seq for m in msgs] != list(range(len(msgs))) or not 0 <= k <= len(msgs):
             raise ValueError("bad divergence point")
         if [l.seq for l in page_tail] != list(range(k, k + len(page_tail))):
             raise ValueError("page tail must continue at k contiguously")
-        tail_paths = [a.path for m in msgs[k:] for a in m.attachments]
+        tail_paths = [a.path for m in msgs if m.seq >= k for a in m.attachments]
         now = now_ms()
         copied = []
         committed = False
@@ -260,6 +260,11 @@ class ChatRepository:
                 st = BackupStateDao(db).get(session_id)
                 if st is None:
                     raise ValueError(f"Session {session_id} has no backup state")
+                n = db.scalar("SELECT COUNT(*) FROM messages WHERE sessionId = ?", (session_id,))
+                top = db.scalar("SELECT COALESCE(MAX(seq), -1) FROM messages WHERE sessionId = ?", (session_id,))
+                if n != len(msgs) or top != len(msgs) - 1 or not db.scalar(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ? AND deletedLocally = 0)", (session_id,)):
+                    raise ValueError("session changed while diverging")
                 bid = db.execute("INSERT INTO sessions (characterId, startedAt, lastActivityAt, notionPageId, title, "
                                  "branchedFromSessionId, syncId) VALUES (?,?,?,NULL,?,?,?)",
                                  (source.character_id, now, now, source.title, session_id, str(uuid.uuid4()))).lastrowid

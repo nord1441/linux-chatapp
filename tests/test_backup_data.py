@@ -210,6 +210,39 @@ class DivergeTest(Base):
         self.assertEqual(self.counts()[0], 1)
         self.assertEqual(BackupStateDao(self.db).get(self.s.id).written_seq, 1)
 
+    def test_created_at_out_of_seq_order(self):
+        s = self.repo.start_session(1, 1)
+        self.repo.append(s.id, "user", "u0", None, 50, attachments=[self.photo("q0.jpg")])
+        self.repo.append(s.id, "assistant", "a1", None, 60, attachments=[self.photo("q1.jpg")])
+        self.db.execute("UPDATE messages SET createdAt = 10 WHERE sessionId = ? AND seq = 1", (s.id,))  # seq 1 is older
+        BackupStateDao(self.db).upsert(BackupState(s.id, "p", "d", written_seq=0))
+        br = self.repo.diverge_to_branch(s.id, 1, [Line(1, "assistant", "P1", None, 70, None)])
+        by_seq = lambda sid: [r["text"] for r in self.db.query("SELECT text FROM messages WHERE sessionId = ? ORDER BY seq", (sid,))]
+        self.assertEqual(by_seq(br.id), ["u0", "a1"])
+        self.assertEqual(by_seq(s.id), ["u0", "P1"])
+        self.assertNotIn("q1.jpg", self.files.list())
+        self.assertIn("q0.jpg", self.files.list())
+        self.assertEqual(len(self.files.list()), 5)  # setUp p0,p2 + q0 + the branch copies of q0,q1
+
+    def test_concurrent_append_aborts_cleanly(self):
+        before = sorted(self.files.list())
+        orig = self.repo.messages
+
+        def racing(sid):
+            out = orig(sid)
+            self.repo.append(sid, "user", "late", None, 99)
+            return out
+
+        n_before = self.db.scalar("SELECT COUNT(*) FROM messages")
+        with mock.patch.object(self.repo, "messages", racing):
+            with self.assertRaises(ValueError):
+                self.repo.diverge_to_branch(self.s.id, 2, self.tail)
+        self.assertEqual(sorted(self.files.list()), before)
+        self.assertEqual(self.counts()[0], 1)
+        self.assertEqual(self.db.scalar("SELECT COUNT(*) FROM messages"), n_before + 1)
+        self.assertEqual(self.seqs(self.s.id), [0, 1, 2, 3, 4])
+        self.assertEqual(BackupStateDao(self.db).get(self.s.id).written_seq, 1)
+
 
 class BackupStateDaoTest(Base):
     def test_crud(self):
