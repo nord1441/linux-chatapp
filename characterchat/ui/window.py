@@ -25,6 +25,7 @@ class MainWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Character Chat", default_width=520, default_height=860)
         self.c = container
         self.controller = ChatController(container)
+        container.attach_chat_controller(self.controller)  # busy sessions for the pull, turn completion -> backup sync
         self.toasts = Adw.ToastOverlay()
         self.nav = Adw.NavigationView()
         self.toasts.set_child(self.nav)

@@ -15,7 +15,7 @@ from .character import CharacterAssets, CharacterRepository
 from .chat.attachments import AttachmentFiles
 from .chat.photos import PhotoImporter
 from .chat.repository import ChatRepository
-from .data.db import Database, PendingOpDao
+from .data.db import BackupStateDao, Database, PendingOpDao
 from .data.settings import SettingsStore
 from .llm.registry import LlmKeyStore, LlmSettingsService, ProviderRegistry
 from .mcp.client import McpClient, McpUnauthorized
@@ -24,8 +24,14 @@ from .mcp.oauth import McpOAuth, McpOAuthError, TokenStore
 from .mcp.servers import AuthRouter, BearerAuthProvider, McpServerRepository
 from .mcp.tool_host import SwitchingToolHost
 from .memory import routing, scope_policy
+from .memory import ids as notion_ids
 from .memory.access import NotionAccess
-from .memory.db_info import SettingsDatabaseInfoStore
+from .memory.backup.catchup import BackupCatchUp
+from .memory.backup.poller import BackupPoller
+from .memory.backup.restorer import BackupRestorer
+from .memory.backup.sync import BackupConfig, BackupSync
+from .memory.backup.writer import BackupError, McpBackupWriter
+from .memory.db_info import NotionDatabaseInfoProvider, SettingsDatabaseInfoStore
 from .memory.recorder import FlushScheduler, MemoryRecorder
 from .memory.summarizer import Summarizer
 from .memory.tool_call import NotionWriteError, TRANSIENT
@@ -56,8 +62,56 @@ class _CurrentWriter:
         return self._current().ensure_database_properties(database_id)
 
 
+class _CurrentBackupWriter:
+    """Resolves the backup writer at call time, so a changed Notion account or database never keeps a stale one. No
+    Notion connection = TRANSIENT (as Android: the session stays pending; the config is off without a server anyway)."""
+
+    def __init__(self, container):
+        self._c = container
+
+    def _current(self):
+        w = self._c.current_backup_writer()
+        if w is None:
+            raise BackupError(TRANSIENT, "Notionが未接続です")
+        return w
+
+    def create_session_page(self, *a):
+        return self._current().create_session_page(*a)
+
+    def append_transcript(self, *a):
+        return self._current().append_transcript(*a)
+
+    def list_sessions(self, database_id, cursor):
+        return self._current().list_sessions(database_id, cursor)
+
+    def read_page(self, database_id, page_id):
+        return self._current().read_page(database_id, page_id)
+
+    def ensure_database_properties(self, database_id):
+        return self._current().ensure_database_properties(database_id)
+
+
+class _VolatileInfoStore:
+    """The backup database's schema is kept in memory only (the settings slot belongs to the memory database)."""
+
+    def load(self, _database_id):
+        return None
+
+    def save(self, _info):
+        pass
+
+    def clear(self):
+        pass
+
+
+# setting keys after whose change the backup writer is rebuilt (its schema / isolation caches are then stale)
+_WRITER_KEYS = ("notion.databaseId", "backup.databaseId", "backup.enabled", "backup.pullEnabled", "backup.notBefore")
+
+
 class AppContainer:
-    def __init__(self, secrets, data_root=None, settings=None, in_memory=False):
+    def __init__(self, secrets, data_root=None, settings=None, in_memory=False, backup_timer_factory=None,
+                 backup_runner=None):
+        """backup_timer_factory / backup_runner: the backup poller's timer and runner (tests inject fakes)."""
         self.data_root = data_root or paths.data_dir()
         self.secrets = secrets
         self.db = Database(":memory:" if in_memory else os.path.join(self.data_root, "characterchat.db"))
@@ -88,6 +142,7 @@ class AppContainer:
         self.flush_scheduler = FlushScheduler(lambda: self.recorder.flush())
         self.recorder = MemoryRecorder(_CurrentWriter(self), self.summarizer, self.chats, self.pending,
                                        self.memory_database_id, self.flush_scheduler)
+        self._init_backup(backup_timer_factory, backup_runner)
         self._last_db_id = self.settings.notion_database_id()
         self.settings.changed.connect(self._on_setting)
 
@@ -146,12 +201,107 @@ class AppContainer:
             if v != self._last_db_id:
                 self._last_db_id = v
                 self.on_notion_auth_changed()
+        if key in _WRITER_KEYS:
+            self._invalidate_backup_writer()
+        if key == "backup.enabled" and self._started:
+            self.backup_poller.set_enabled(self.settings.backup_enabled())
 
     def on_notion_auth_changed(self):
         with self._route_lock:
             r = self._route
         if r is not None:
             r[1].invalidate_caches()
+        self._invalidate_backup_writer()
+
+    # ---- chat backup (its own lane: never touches the memory recorder, pending_ops or the FlushScheduler) -------
+
+    def _init_backup(self, timer_factory, runner):
+        self._started = False
+        self._busy_fn = lambda: set()
+        self._backup_lock = threading.Lock()
+        self._backup_writer = None  # (NotionAccess, McpBackupWriter) for the current access
+        self.backup_state = BackupStateDao(self.db)
+        self.backup_config = BackupConfig(enabled=self._backup_enabled, database_id=self._backup_database_id,
+                                          not_before=self.settings.backup_not_before,
+                                          pull_enabled=self.settings.backup_pull_enabled)
+        self._backup_writer_proxy = _CurrentBackupWriter(self)
+        self.backup_catchup = BackupCatchUp(self._backup_writer_proxy, self.chats, self.characters, self.backup_state,
+                                            self.backup_config, busy_session_ids=lambda: self._busy_fn())
+        self.backup_sync = BackupSync(self._backup_writer_proxy, self.chats, self.backup_state, self.backup_config,
+                                      catch_up=self.backup_catchup, character_name=self._character_name)
+        # the cycle is sync_all (it runs the catch-up itself, under its lock, when pull is on); late-bound so the
+        # poller always calls the current sync_all
+        poller_kw = {k: v for k, v in (("timer_factory", timer_factory), ("runner", runner)) if v is not None}
+        self.backup_poller = BackupPoller(lambda: self.backup_sync.sync_all(), **poller_kw)
+        self.backup_restorer = BackupRestorer(self._backup_writer_proxy, self.chats, self.characters, self.backup_config,
+                                              state_dao=self.backup_state, lock=self.backup_sync.lock,
+                                              on_imported=lambda: self.backup_sync.request_sync())
+
+    def _backup_enabled(self):
+        """Backup is on only with a Notion server (as Android)."""
+        return self.settings.backup_enabled() and routing.choose_notion_server(self.mcp_servers.all()) is not None
+
+    def _backup_database_id(self):
+        """The backup database, never the memory database (the writer also refuses shared database / data-source ids)."""
+        v = (self.settings.backup_database_id() or "").strip()
+        if not v:
+            return None
+        memory = (self._database_id() or "").strip()
+        if memory and (notion_ids.normalize(memory) or memory) == (notion_ids.normalize(v) or v):
+            return None
+        return v
+
+    def _character_name(self, character_id):
+        c = self.characters.get(character_id)
+        return c.display_name if c is not None else None
+
+    def _current_route(self):
+        s = routing.choose_notion_server(self.mcp_servers.all())
+        return self._route_for(s.id if s else None)
+
+    def current_backup_writer(self):
+        """The McpBackupWriter on the current Notion access's raw hub; None while Notion is not connected."""
+        r = self._current_route()
+        if r is None:
+            return None
+        server_id, access = r
+        with self._backup_lock:
+            cur = self._backup_writer
+            if cur is not None and cur[0] is access:
+                return cur[1]
+            w = self._build_backup_writer(server_id, access)
+            self._backup_writer = (access, w)
+            return w
+
+    backup_writer = current_backup_writer
+
+    def _build_backup_writer(self, server_id, access):
+        hub = access.raw_hub
+        # both quiet: their failures would otherwise log Notion text
+        backup_info = NotionDatabaseInfoProvider(hub, server_id, _VolatileInfoStore(), quiet=True)
+        memory_info = NotionDatabaseInfoProvider(hub, server_id, self.info_store, current_database_id=self._database_id,
+                                                 quiet=True)
+        return McpBackupWriter(hub, server_id, backup_info, parent_resolver=access.parent_resolver,
+                               backup_database_id=self._backup_database_id, memory_database_id=self._database_id,
+                               memory_info_provider=memory_info)
+
+    def _invalidate_backup_writer(self):
+        with self._backup_lock:
+            self._backup_writer = None
+
+    def set_busy_session_ids(self, fn):
+        """The chat controller (made by the window, not here) tells the catch-up which sessions to leave alone."""
+        self._busy_fn = fn or (lambda: set())
+
+    def attach_chat_controller(self, controller):
+        self.set_busy_session_ids(controller.busy_session_ids)
+        controller.turn_completed.connect(self._on_turn_completed)
+
+    def _on_turn_completed(self, _session_id):
+        try:
+            self.backup_sync.request_sync()
+        except Exception as e:  # never let the backup disturb the turn (or the memory recording)
+            log("AppContainer", f"backup request failed: {type(e).__name__}")
 
     # ---- lifecycle ------------------------------------------------------------------------------------------------
 
@@ -166,6 +316,9 @@ class AppContainer:
                 self.flush_scheduler.schedule()
 
         threading.Thread(target=work, daemon=True).start()
+        self._started = True
+        self.backup_poller.set_enabled(self.settings.backup_enabled())
+        self.backup_sync.request_sync()
 
     # ---- notion / mcp settings support (blocking: call off the UI thread) ---------------------------------------
 
