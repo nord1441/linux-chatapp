@@ -109,6 +109,15 @@ class BackupPagesTest(unittest.TestCase):
         self.c.settings.set_backup_enabled(True)
         p.refresh()
 
+    def test_confirming_a_check_does_not_rebuild_the_page(self):
+        """The poller stamps backup.lastCheckedAt every ~20 s; rebuilding then would wipe a half-typed URL."""
+        p = backup_page.BackupPage(self.win, self.c)
+        with mock.patch.object(p, "refresh") as refresh:
+            self.c.settings.set_backup_last_checked_at(123)
+            refresh.assert_not_called()
+            self.c.settings.set_backup_enabled(True)
+            refresh.assert_called()
+
     def test_invalid_input_shows_fixed_text_and_saves_nothing(self):
         p = backup_page.BackupPage(self.win, self.c)
         p.db_entry.set_text("not a database")

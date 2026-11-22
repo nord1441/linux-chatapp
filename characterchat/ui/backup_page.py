@@ -33,7 +33,7 @@ class BackupPage:
         self._token = 0  # newest check wins
         self._syncing = False  # a switch change made by refresh itself
         self._listeners = [
-            container.settings.changed.connect(lambda k: on_main(self.refresh) if k.startswith("backup.") or k == "notion.databaseId" else None),
+            container.settings.changed.connect(lambda k: on_main(self.refresh) if (k.startswith("backup.") and k != "backup.lastCheckedAt") or k == "notion.databaseId" else None),
             container.db.changed.connect(lambda t: on_main(self.refresh) if t in ("sessions", "backup_state") else None),
         ]
         self.page.connect("hidden", lambda *_: self._dispose())
