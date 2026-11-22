@@ -288,28 +288,56 @@ class PullTest(Base):
         self.assertIn(s.id, cu.run(DB).confirmed)
         self.assertEqual(5, len(self.chats.messages(s.id)))
 
-    def test_a_refused_repository_change_is_recorded_and_does_not_stop_the_cycle(self):
+    def test_a_local_change_racing_the_pull_is_not_recorded_and_the_next_cycle_catches_up(self):
+        """A message added locally between planning and append_pulled makes the repository refuse (ValueError). That is
+        a race, not a bad page: nothing is recorded, the cycle goes on, and the next cycle re-plans (here: diverges)."""
         p, q = self.new_page_id(), self.new_page_id()
         s = self.local("s1", p, 3)
         s2 = self.local("s2", q, 3)
         self.touch(s.id, 9_000)
         self.publish("s1", lines(5), p, updated=200)
         self.publish("s2", lines(5), q, updated=200)
+        calls = []
 
-        real = self.chats.append_pulled
+        def busy():
+            calls.append(1)
+            if len(calls) == 2:  # the re-check just before s1's append: a local message lands now
+                self.chats.append(s.id, "user", "raced", None, T0)
+            return set()
 
-        def refuse_s1(sid, ls):
-            if sid == s.id:
-                raise ValueError("session changed")
-            return real(sid, ls)
-
-        self.chats.append_pulled = refuse_s1
-        out = self.catch_up().run(DB)
+        cu = self.catch_up(busy=busy)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = cu.run(DB)
         self.assertNotIn(s.id, out.confirmed)
-        self.assertEqual(3, len(self.chats.messages(s.id)))
-        self.assertEqual(200, self.dao.get(s.id).rejected_updated)
-        self.assertIn(s2.id, out.confirmed)
+        self.assertFalse(out.transient_failure)
+        self.assertEqual(["m0", "m1", "m2", "raced"], self.texts(s.id))
+        self.assertEqual(-1, self.dao.get(s.id).rejected_updated)  # not a refused page version
+        self.assertIn(s2.id, out.confirmed)  # the cycle went on
         self.assertEqual(5, len(self.chats.messages(s2.id)))
+        self.assertNotIn("raced", err.getvalue())
+        # the next cycle re-plans: the page wins from seq 3 on, the local message survives in the branch
+        out = cu.run(DB)
+        self.assertIn(s.id, out.confirmed)
+        self.assertEqual(["m0", "m1", "m2", "m3", "m4"], self.texts(s.id))
+        branch = self.chats.get(s.id + 2)
+        self.assertEqual(s.id, branch.branched_from_session_id)
+        self.assertEqual(["m0", "m1", "m2", "raced"], self.texts(branch.id))
+        self.assertEqual(200, self.dao.get(s.id).known_updated)
+
+    def test_a_repository_refusal_of_a_diverge_is_not_recorded(self):
+        p = self.new_page_id()
+        s = self.local("s1", p, 3)
+        self.publish("s1", lines(2) + [line(2, text="OTHER")], p, updated=200)
+        real = self.chats.diverge_to_branch
+        self.chats.diverge_to_branch = lambda *a: (_ for _ in ()).throw(ValueError("session changed"))
+        cu = self.catch_up()
+        with redirect_stderr(io.StringIO()):
+            self.assertNotIn(s.id, cu.run(DB).confirmed)
+        self.assertEqual(-1, self.dao.get(s.id).rejected_updated)
+        self.chats.diverge_to_branch = real
+        self.assertIn(s.id, cu.run(DB).confirmed)
+        self.assertEqual(["m0", "m1", "OTHER"], self.texts(s.id))
 
     def test_read_failure_leaves_that_session_unconfirmed_and_flags_transient(self):
         p, other = self.new_page_id(), self.new_page_id()
@@ -361,6 +389,29 @@ class PullTest(Base):
         self.assertEqual(3, len(self.chats.messages(s.id)))
         self.assertEqual(0, len(self.writer.reads))
         self.assertNotIn(s.id, out.confirmed)
+
+
+class ImportFailureTest(Base):
+    def test_an_unexpected_import_error_fails_closed_and_shows_failed(self):
+        """Like Android (the exception leaves run() and BackupSync fails closed): (set(), True), status failed."""
+        p = self.new_page_id()
+        s = self.local("s1", p, 3)
+        self.publish("s1", lines(3), p, updated=100)
+        cu = self.catch_up()
+        cu.run(DB)
+        self.assertEqual(PullStatus(T0, 0, False), cu.status())
+
+        def boom():
+            raise OSError(SECRET)
+
+        self.characters.all = boom
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = cu.run(DB)
+        self.assertEqual(CatchUpOutcome(set(), True), out)
+        self.assertEqual(PullStatus(T0, 0, True), cu.status())  # the last successful check stays
+        self.assertNotIn(SECRET, err.getvalue())
+        self.assertIn("OSError", err.getvalue())
 
 
 class ListFailureTest(Base):

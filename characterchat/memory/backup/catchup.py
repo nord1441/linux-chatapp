@@ -146,7 +146,13 @@ class BackupCatchUp:
             elif r == _TRANSIENT:
                 transient = True
 
-        importable = self._import_new(db, db_key, rows, {o.page_id for o in owners}, budget)
+        try:
+            importable = self._import_new(db, db_key, rows, {o.page_id for o in owners}, budget)
+        except Exception as e:
+            # Android lets this leave run() and BackupSync fails closed; do the same here, keeping the last good check time
+            log("BackupCatchUp", f"import failed: {type(e).__name__}")
+            self._set_status(dataclasses.replace(self.status(), failed=True))
+            return CatchUpOutcome(set(), True)
         self._set_status(PullStatus(self._clock(), importable, failed=False))
         return CatchUpOutcome(confirmed, transient)
 
@@ -200,8 +206,11 @@ class BackupCatchUp:
             if isinstance(plan, planner.Diverge):
                 self._chats.diverge_to_branch(sid, plan.at, [self._restored(l) for l in plan.page_tail])
                 return known()
-        except ValueError:
-            return refuse()  # the repository refused (the session changed, bad seq): nothing was changed
+        except ValueError as e:
+            # the repository refused because the session changed since planning (a message added/removed, deleted):
+            # a race, not a bad page. Nothing was changed and nothing is recorded: the next cycle re-plans (as Android).
+            log("BackupCatchUp", f"pull not applied: {type(e).__name__}")
+            return _SKIPPED
         return _SKIPPED
 
     def _import_new(self, db, db_key, rows, owned_pages, budget):
@@ -246,6 +255,8 @@ class BackupCatchUp:
                 created = self._chats.import_synced(decoded.sync_id, character.id, title, self._clock(),
                                                     [self._restored(l) for l in decoded.lines], r.page_id, db_key)
             except ValueError:
+                # unreachable after decode (roles) and the Gap check (seq): a malformed page, not a race (a racing
+                # import of the same conversation returns None instead), so it is not read again at this version
                 self._refused_imports[r.page_id] = updated
                 continue
             if created is None:
