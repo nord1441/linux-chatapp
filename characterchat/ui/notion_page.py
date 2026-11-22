@@ -6,6 +6,7 @@ from ..mcp.servers import OAUTH, McpServer
 from ..memory import ids, parsers, routing
 from ..memory.tool_call import NotionWriteError, PERMANENT
 from ..util import on_main, run_async
+from . import backup_logic
 from .common import button, clear, confirm, label, open_uri, page, vbox
 
 SERVER_ID, SERVER_NAME, SERVER_URL = "notion", "Notion", "https://mcp.notion.com/mcp"
@@ -102,6 +103,14 @@ class NotionPage:
         g.add(fr)
         self.box.append(g)
 
+        # ---- chat backup
+        g = Adw.PreferencesGroup(title="会話のバックアップ")
+        row = Adw.ActionRow(title="会話のバックアップ", subtitle="会話の全文を別のNotionデータベースに保存します", activatable=True)
+        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        row.connect("activated", lambda *_: self.win.open_backup_settings())
+        g.add(row)
+        self.box.append(g)
+
     # ---- actions ----------------------------------------------------------------------------------------------
 
     def _connect(self):
@@ -154,10 +163,12 @@ class NotionPage:
         confirm(self.win, "Notionからログアウトしますか？", "ログアウトすると、会話の記録と記憶の検索ができなくなります。", "ログアウト", ok)
 
     def _submit(self):
-        pid = ids.normalize(self.db_entry.get_text())
-        if pid is None:
-            self.win.toast("NotionのデータベースURLまたはIDを入力してください")
+        raw = self.db_entry.get_text()
+        ok, msg = backup_logic.validate_memory_database(raw, self.c.settings.backup_database_id())
+        if not ok:  # not a database id, or the chat backup database (the two must stay apart)
+            self.win.toast(msg)
             return
+        pid = ids.normalize(raw)
         self.c.settings.set_notion_database_id(pid)
         self._run_ensure(pid)
 

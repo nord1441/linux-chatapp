@@ -43,6 +43,7 @@ _VIEW = re.compile(r'^<view url="\{\{view://([0-9a-fA-F-]{32,36})\}\}">$', re.M)
 
 _MSG = {PERMANENT: "Notionの操作を実行できませんでした", TRANSIENT: "Notionとの通信に失敗しました"}
 _SAME_AS_MEMORY = "メモリ用データベースにはバックアップできません"
+SAME_AS_MEMORY = _SAME_AS_MEMORY  # public: the settings screen tells this refusal apart from other permanent ones
 
 
 class BackupError(NotionWriteError):

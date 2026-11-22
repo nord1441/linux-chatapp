@@ -11,12 +11,14 @@ from ..chat.controller import ChatController  # noqa: E402
 from ..util import on_main  # noqa: E402
 from . import settings_home  # noqa: E402
 from .avatar_view import AvatarView  # noqa: E402
+from .backup_page import BackupPage  # noqa: E402
 from .characters_page import CharacterListPage  # noqa: E402
 from .chat_page import ChatPage  # noqa: E402
 from .llm_page import LlmPage  # noqa: E402
 from .mcp_page import McpPage  # noqa: E402
 from .misc_pages import BackgroundPage, OnboardingPage, licenses_page  # noqa: E402
 from .notion_page import NotionPage  # noqa: E402
+from .restore_page import RestorePage  # noqa: E402
 from .sessions_page import SessionsPage  # noqa: E402
 
 
@@ -39,6 +41,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.nav.add(self.chat)
         self.connect("notify::suspended", lambda *_: self.avatar.set_paused(self.get_property("suspended")))
         self.notion_page = None
+        # the backup poller runs fast while the window is in the foreground, slowly otherwise
+        self.connect("notify::is-active", lambda *_: container.backup_poller.set_active(self.is_active()))
+        container.backup_poller.set_active(self.is_active())
         if not container.settings.onboarding_done():
             self.open_onboarding()
 
@@ -80,6 +85,12 @@ class MainWindow(Adw.ApplicationWindow):
     def open_notion_settings(self):
         self.notion_page = NotionPage(self, self.c)
         self.push(self.notion_page.page)
+
+    def open_backup_settings(self):
+        self.push(BackupPage(self, self.c).page)
+
+    def open_restore(self):
+        self.push(RestorePage(self, self.c).page)
 
     def open_mcp_settings(self):
         self.push(McpPage(self, self.c).page)
