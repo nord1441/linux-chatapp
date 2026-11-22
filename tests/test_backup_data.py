@@ -7,7 +7,7 @@ from unittest import mock
 from characterchat.chat.attachments import AttachmentFiles, NewAttachment
 from characterchat.chat.repository import ChatRepository
 from characterchat.data.db import BackupState, BackupStateDao, Database
-from characterchat.memory.backup.transcript import SyncLine as Line
+from characterchat.memory.backup.transcript import Line
 
 OLD = """
 CREATE TABLE sessions (
