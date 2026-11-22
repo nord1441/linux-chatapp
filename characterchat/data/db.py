@@ -318,6 +318,38 @@ class BackupStateDao:
     def delete(self, session_id):
         self.db.execute("DELETE FROM backup_state WHERE sessionId = ?", (session_id,), table="backup_state")
 
+    def dirty_session_ids(self, not_before, current_db):
+        """Live, not FAILED sessions that need a backup pass, oldest id first: eligible when started at/after not_before
+        OR already holding a page (re-enabling without past sessions must not orphan them), and dirty when they have
+        messages beyond writtenSeq OR (with messages) their page is in another database than current_db (the normalized
+        current backup database; '' = none) so they need a full copy there. Same conditions as Android's."""
+        return [r["id"] for r in self.db.query("SELECT s.id " + _BACKUP_DIRTY + " ORDER BY s.id",
+                                               {"notBefore": int(not_before), "currentDb": current_db or ""})]
+
+    def pending_count(self, not_before, current_db):
+        """How many sessions dirty_session_ids would return."""
+        return self.db.scalar("SELECT COUNT(*) " + _BACKUP_DIRTY, {"notBefore": int(not_before), "currentDb": current_db or ""})
+
+    def failed_count(self):
+        """FAILED sessions that still exist locally (a soft-deleted session is no longer backed up)."""
+        return self.db.scalar("SELECT COUNT(*) FROM backup_state b JOIN sessions s ON s.id = b.sessionId "
+                              "WHERE s.deletedLocally = 0 AND b.status = 'FAILED'")
+
+    def retry_failed(self):
+        """Every FAILED session back to PENDING with no attempts; returns how many."""
+        return self.db.execute("UPDATE backup_state SET status = 'PENDING', attempts = 0 WHERE status = 'FAILED'",
+                               table="backup_state").rowcount
+
+
+# FROM / WHERE shared by dirty_session_ids and pending_count (Android's BACKUP_DIRTY, verbatim).
+_BACKUP_MAX_SEQ = "(SELECT COALESCE(MAX(m.seq), -1) FROM messages m WHERE m.sessionId = s.id)"
+_BACKUP_DIRTY = (
+    "FROM sessions s LEFT JOIN backup_state b ON b.sessionId = s.id "
+    "WHERE s.deletedLocally = 0 AND COALESCE(b.status, 'PENDING') <> 'FAILED' "
+    "AND (s.startedAt >= :notBefore OR b.pageId IS NOT NULL) "
+    f"AND ({_BACKUP_MAX_SEQ} > COALESCE(b.writtenSeq, -1) "
+    f"OR (:currentDb <> '' AND b.pageId IS NOT NULL AND COALESCE(b.databaseId, '') <> :currentDb AND {_BACKUP_MAX_SEQ} >= 0))")
+
 
 def dumps(v):
     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))

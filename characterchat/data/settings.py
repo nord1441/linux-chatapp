@@ -132,6 +132,50 @@ class SettingsStore:
     def set_consent_accepted_at(self, millis):
         self.set("consent.acceptedAt", int(millis))
 
+    # ---- Notion chat backup ---------------------------------------------------------------------------------------
+
+    def backup_enabled(self):
+        """Notion chat backup on/off. Missing or wrongly typed = False."""
+        return self.get("backup.enabled") is True
+
+    def set_backup_enabled(self, on):
+        self.set("backup.enabled", bool(on))
+
+    def backup_pull_enabled(self):
+        """Catching up with / importing other devices' conversations (needs the backup on). Missing or wrongly typed = True."""
+        return self.get("backup.pullEnabled") is not False
+
+    def set_backup_pull_enabled(self, on):
+        self.set("backup.pullEnabled", bool(on))
+
+    def backup_database_id(self):
+        """The backup database (never the memory database); None = none chosen."""
+        v = self.get("backup.databaseId")
+        return v if isinstance(v, str) else None
+
+    def set_backup_database_id(self, v):
+        self.set("backup.databaseId", v)
+
+    def backup_not_before(self):
+        """Only sessions started at/after this epoch millis are backed up (0 = everything, also the past)."""
+        v = self.get("backup.notBefore")
+        if isinstance(v, bool) or not isinstance(v, int):
+            return 0
+        return max(v, 0)
+
+    def set_backup_not_before(self, epoch_ms):
+        self.set("backup.notBefore", max(int(epoch_ms), 0))
+
+    def backup_last_checked_at(self):
+        """When the last catch-up with the backup database succeeded (epoch millis); None = never."""
+        v = self.get("backup.lastCheckedAt")
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return None
+        return v
+
+    def set_backup_last_checked_at(self, epoch_ms):
+        self.set("backup.lastCheckedAt", None if epoch_ms is None else max(int(epoch_ms), 0))
+
     # ---- history transparency / delayed replies ---------------------------------------------------------------
 
     HISTORY_TRANSPARENCY_DEFAULT = 0.1
