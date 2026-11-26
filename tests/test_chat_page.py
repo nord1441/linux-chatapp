@@ -55,6 +55,14 @@ class ChatPageTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_reading_mode_is_sticky_until_back_to_latest(self):
+        self.page._set_reading(True)
+        self.assertEqual(self.page._distance_from_bottom(), 0)  # already at the bottom
+        self.page._on_scrolled(self.page.scroller.get_vadjustment())
+        self.assertTrue(self.page.reading)
+        self.page._scroll_to_bottom()  # what "back to latest" and sending call
+        self.assertFalse(self.page.reading)
+
     def test_streaming_does_not_rebuild_photo_bubbles(self):
         calls = []
         real = self.page._picture

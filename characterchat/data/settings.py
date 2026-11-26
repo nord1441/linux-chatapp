@@ -9,7 +9,7 @@ import threading
 
 from ..util import Observable
 
-PROVIDERS = ("OPENAI", "SAKANA", "ANTHROPIC", "GEMINI")
+PROVIDERS = ("OPENAI", "SAKANA", "ANTHROPIC", "GEMINI", "FASTMETAL")
 
 
 class SettingsStore:

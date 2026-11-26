@@ -1,5 +1,5 @@
 """Chat screen (layout B): character full-window behind a translucent chat. Every bubble shares one adjustable
-transparency (settings); scrolling up enters a reading mode (dark scrim, wider bubbles) until back at the bottom."""
+transparency (settings); scrolling up enters a reading mode (dark scrim, wider bubbles) that lasts until "back to latest" or a send."""
 
 import os
 import urllib.parse
@@ -18,7 +18,6 @@ from .photo_viewer import PhotoViewer  # noqa: E402
 
 SCRIM_ALPHA = 0.55
 READING_ENTER_PX = 24
-READING_EXIT_PX = 6
 THUMB_SIZE = 64
 BUBBLE_CHARS = 48
 # Reading mode: the thread may use the whole width (over the character), so bubbles may be wider too.
@@ -418,8 +417,7 @@ class ChatPage(Adw.NavigationPage):
         d = self._distance_from_bottom()
         if not self.reading and d > READING_ENTER_PX:
             self._set_reading(True)
-        elif self.reading and d <= READING_EXIT_PX:
-            self._set_reading(False)
+        # Reading mode is sticky: reaching the bottom does not leave it (only "back to latest" or a send does).
 
     def _on_adjustment_changed(self, adj):
         if not self.reading:

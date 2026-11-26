@@ -93,7 +93,7 @@ def licenses_page():
 class OnboardingPage:
     """Consent notice, then a checklist: character -> LLM key -> Notion (optional)."""
 
-    NOTICE = ("会話の内容は、選んだAIサービス（OpenAI / Sakana / Anthropic / Google）のサーバーに送信されます。"
+    NOTICE = ("会話の内容は、選んだAIサービス（OpenAI / Sakana / Anthropic / Google / FastMetal）のサーバーに送信されます。"
               "Notionを使う場合は、要約がNotionに保存されます。APIキーはこのPCのキーリングに暗号化して保存され、開発者には送られません。"
               "モデルやモーションなどのデータはアプリに含まれていません。ご自身が利用できるものを取り込んでください。")
 

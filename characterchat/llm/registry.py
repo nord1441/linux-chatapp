@@ -7,14 +7,19 @@ from .gemini import GeminiClient
 from .openai_compat import OpenAiCompatClient
 from .types import Capabilities, LlmException, OTHER
 
-PROVIDERS = ("OPENAI", "SAKANA", "ANTHROPIC", "GEMINI")
+PROVIDERS = ("OPENAI", "SAKANA", "ANTHROPIC", "GEMINI", "FASTMETAL")
 
 # Sakana: verified on a device (sakana-namazu and fugu): streaming and tool calls both work.
 SAKANA_CAPABILITIES = Capabilities(streaming=True, tools=True, images=True)
 
+# FastMetal (https://fastmetal.jp, OpenAI-compatible at https://api.fastmetal.ai/v1). The docs do not state tool/image
+# support, so both are enabled optimistically; still to be verified on a device (same as the Android app).
+FASTMETAL_CAPABILITIES = Capabilities(streaming=True, tools=True, images=True)
+
 
 def provider_label(p):
-    return {"OPENAI": "OpenAI", "SAKANA": "Sakana", "ANTHROPIC": "Anthropic", "GEMINI": "Gemini"}[p]
+    return {"OPENAI": "OpenAI", "SAKANA": "Sakana", "ANTHROPIC": "Anthropic", "GEMINI": "Gemini",
+            "FASTMETAL": "FastMetal"}[p]
 
 
 def secret_key(provider):
@@ -34,6 +39,8 @@ class ProviderRegistry:
             return OpenAiCompatClient("https://api.openai.com", key, Capabilities(streaming=True, tools=True, images=True))
         if provider == "SAKANA":
             return OpenAiCompatClient("https://api.sakana.ai", key, SAKANA_CAPABILITIES)
+        if provider == "FASTMETAL":
+            return OpenAiCompatClient("https://api.fastmetal.ai", key, FASTMETAL_CAPABILITIES)
         if provider == "ANTHROPIC":
             return AnthropicClient(key)
         if provider == "GEMINI":

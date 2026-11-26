@@ -1,4 +1,4 @@
-"""OpenAI-compatible `/v1/chat/completions` (OpenAI, Sakana). ToolResult.is_error is sent as an "Error: " prefix."""
+"""OpenAI-compatible `/v1/chat/completions` (OpenAI, Sakana, FastMetal). ToolResult.is_error is sent as an "Error: " prefix."""
 
 import json
 

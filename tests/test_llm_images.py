@@ -52,6 +52,16 @@ class ImageSerializationTest(unittest.TestCase):
         for p in PROVIDERS:
             self.assertTrue(reg.client(p).capabilities.images, p)
 
+    def test_fastmetal_uses_its_own_base_url_and_key(self):
+        from characterchat.llm.registry import FASTMETAL_CAPABILITIES, provider_label
+        secrets = MemorySecretStore()
+        self.assertIsNone(ProviderRegistry(secrets).client("FASTMETAL"))
+        secrets.put_durable(secret_key("FASTMETAL"), "fm-key")
+        c = ProviderRegistry(secrets).client("FASTMETAL")
+        self.assertEqual(c.base, "https://api.fastmetal.ai")
+        self.assertEqual(c.capabilities, FASTMETAL_CAPABILITIES)
+        self.assertEqual(provider_label("FASTMETAL"), "FastMetal")
+
 
 if __name__ == "__main__":
     unittest.main()
