@@ -238,6 +238,16 @@ class Listing(WriterCase):
         q = self.hub.named("query-data-sources")[0]["data"]
         self.assertTrue(q["view_url"].endswith("?v=41f7c1f8f3548021802c000c3f94d624"))
 
+    def test_view_accepted_without_braces(self):
+        # Notion's fetch now writes <view url="view://ID"> (no {{ }}); the old form keeps working (see the fixture)
+        env = json.loads(res("fetch-database.json"))
+        self.assertIn("{{view://41f7c1f8", env["text"])
+        env["text"] = env["text"].replace("{{view://", "view://").replace('}}">', '">')
+        self.hub.override = lambda b, a: ToolResult(json.dumps(env), False) if b == "notion-fetch" and ids.normalize(a["id"]) == DB else None
+        self.writer().list_sessions(DB, None)
+        q = self.hub.named("query-data-sources")[0]["data"]
+        self.assertTrue(q["view_url"].endswith("?v=41f7c1f8f3548021802c000c3f94d624"))
+
     def test_title_from_real_title_column(self):
         self.hub.schema = FULL_SCHEMA.replace('"名前"', '"Name"')
         body = json.dumps({"results": [{"Name": "English \\[x\\]", "名前": "wrong", "セッションID": "s1",

@@ -39,7 +39,8 @@ _COLUMNS = [(PROP_DATE, "DATE"), (PROP_CHARACTER, "RICH_TEXT"), (PROP_LLM, "RICH
             (PROP_SESSION, "RICH_TEXT"), (PROP_COUNT, "NUMBER"), (PROP_UPDATED, "DATE")]
 _ADD = "|".join(f'ADD COLUMN "{n}" {t}' for n, t in _COLUMNS)
 _SAFE_STATEMENT = re.compile(f"(?:{_ADD})(?:; (?:{_ADD}))*")
-_VIEW = re.compile(r'^<view url="\{\{view://([0-9a-fA-F-]{32,36})\}\}">$', re.M)
+# `<view url="view://ID">`; older Notion output wrote `<view url="{{view://ID}}">`, so the braces are optional
+_VIEW = re.compile(r'^<view url="(?:\{\{)?view://([0-9a-fA-F-]{32,36})(?:\}\})?">$', re.M)
 
 _MSG = {PERMANENT: "Notionの操作を実行できませんでした", TRANSIENT: "Notionとの通信に失敗しました"}
 _SAME_AS_MEMORY = "メモリ用データベースにはバックアップできません"
