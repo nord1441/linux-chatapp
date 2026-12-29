@@ -169,7 +169,7 @@ class PhotoTurnTest(unittest.TestCase):
         self.ctl.send("これ")
         self.idle()
         u = self.llm.users()[-1]
-        self.assertEqual((u.text, len(u.images), u.images[0].mime_type), ("これ", 1, "image/jpeg"))
+        self.assertEqual((u.text.split("\n", 1)[1], len(u.images), u.images[0].mime_type), ("これ", 1, "image/jpeg"))
         self.assertEqual(len(self.ctl.state.messages[0].attachments), 1)
         self.assertEqual(self.ctl.state.draft_photos, ())
 
@@ -244,7 +244,7 @@ class PhotoTurnTest(unittest.TestCase):
         self.ctl.retry_without_photos()
         self.idle()
         self.assertTrue(all(u.images == () for u in self.llm.users()))
-        self.assertEqual(self.llm.users()[-1].text, "[写真1枚] これ")
+        self.assertEqual(self.llm.users()[-1].text.split("\n", 1)[1], "[写真1枚] これ")
         self.assertEqual(len(self.ctl.state.messages[0].attachments), 1)
         self.assertEqual(self.ctl.state.messages[-1].role, "assistant")
 

@@ -1,11 +1,13 @@
 import tempfile
 import unittest
+from collections import namedtuple
 
 from characterchat import util
 from characterchat.avatar import emotion as emo
 from characterchat.character import Character
 from characterchat.chat.controller import ChatController
 from characterchat.chat.repository import needs_new_session, now_ms
+from characterchat.chat.session_groups import group_sessions
 from characterchat.container import AppContainer
 from characterchat.data.secrets import MemorySecretStore
 from characterchat.llm.types import Capabilities, Done, TextDelta
@@ -58,6 +60,27 @@ class SessionContinuityTest(unittest.TestCase):
             import time
             time.sleep(0.01)
         self.assertEqual(ctl.state.session_id, row.id)
+
+    def test_start_conversation_with_another_character_switches_to_it(self):
+        other = self.c.characters.save(Character(0, "リン", None, "x", (), {}))
+        row = self.c.chats.start_session(self.cid, now_ms())
+        ctl = ChatController(self.c)
+        ctl.start_conversation_with(other)
+        self.assertEqual((ctl.state.character.id, ctl.state.session_id), (other, None))
+        ctl.resume_session(row.id)
+        ctl.start_conversation_with(self.cid)  # the current one: still a fresh conversation
+        self.assertEqual((ctl.state.character.id, ctl.state.session_id), (self.cid, None))
+        ctl.start_conversation_with(None)
+        self.assertEqual(ctl.state.character.id, self.cid)
+
+
+class GroupSessionsTest(unittest.TestCase):
+    def test_grouped_by_character_in_order_of_latest_activity_with_deleted_ones_together(self):
+        S = namedtuple("S", "id character_id")
+        rows = [S(1, 7), S(2, 98), S(3, 5), S(4, 7), S(5, 99)]  # newest first
+        groups = group_sessions(rows, {5: "リン", 7: "ミク", 8: "会話なし"})
+        self.assertEqual([(k, n, [s.id for s in g]) for k, n, g in groups],
+                         [(7, "ミク", [1, 4]), (None, None, [2, 5]), (5, "リン", [3])])
 
 
 if __name__ == "__main__":

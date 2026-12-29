@@ -23,7 +23,7 @@ from .mcp.hub import McpHub
 from .mcp.oauth import McpOAuth, McpOAuthError, TokenStore
 from .mcp.servers import AuthRouter, BearerAuthProvider, McpServerRepository
 from .mcp.tool_host import SwitchingToolHost
-from .memory import routing, scope_policy
+from .memory import routing
 from .memory import ids as notion_ids
 from .memory.access import NotionAccess
 from .memory.backup.catchup import BackupCatchUp
@@ -389,7 +389,7 @@ class AppContainer:
     def list_mcp_tools(self, server):
         """('fixed', names) | ('loaded', [(name, desc)]) | ('failed', 'UNAUTHORIZED'|'TIMEOUT'|'FAILED')."""
         if routing.is_notion_mcp_url(server.url):
-            return ("fixed", sorted(scope_policy.EXPOSED))
+            return ("fixed", sorted(routing.CHAT_NOTION_TOOLS))
         result = {}
 
         def run():

@@ -67,6 +67,11 @@ class MainWindow(Adw.ApplicationWindow):
     def push(self, page):
         self.nav.push(page)
 
+    def pop_page(self, page):
+        """Leaves [page] if it is the one on screen."""
+        if self.nav.get_visible_page() is page:
+            self.nav.pop()
+
     def pop_to_chat(self):
         self.nav.pop_to_tag("chat")
 

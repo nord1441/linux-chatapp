@@ -95,8 +95,9 @@ class ChatEngine:
         if llm is None:
             raise LlmException(INVALID_KEY, "APIキーが設定されていません")
         offered = self._list_tools() if llm.capabilities.tools else []
-        system = prompt.system(character, self._db(), tools_available=bool(offered), now=self._now())
-        messages = self._trim(history) + [User(user_text, tuple(images))]
+        system = prompt.system(character, self._db(), tools_available=bool(offered))
+        stamped = prompt.time_note(self._now()) + "\n" + user_text
+        messages = self._trim(history) + [User(stamped, tuple(images))]
         turn = _Turn()
         rounds = 0
         empty_after_tools = False

@@ -4,10 +4,22 @@ policy host; every other Notion-like server is excluded; the rest pass through u
 import re
 import urllib.parse
 
-from ..mcp.tool_host import ToolHost
+from ..llm.types import ToolDef
+from ..mcp.tool_host import POLICY, ToolHost, ToolResult
 
 POLICY_ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_-]{0,39}")
 HOST = "mcp.notion.com"
+
+# The chat only reads Notion. These short definitions of our own replace the server's, which are thousands of tokens
+# and are re-sent with every request.
+CHAT_NOTION_TOOLS = {t.name: t for t in (
+    ToolDef("notion-search", "過去の会話の記録を検索する。",
+            '{"type":"object","properties":{"query":{"type":"string","description":"検索する言葉"},'
+            '"page_size":{"type":"integer","description":"件数（既定10）"}},"required":["query"]}'),
+    ToolDef("notion-fetch", "検索で見つけた記録のページを読む。",
+            '{"type":"object","properties":{"id":{"type":"string","description":"ページのIDまたはURL"}},'
+            '"required":["id"]}'),
+)}
 
 
 def is_notion_mcp_url(url):
@@ -57,6 +69,9 @@ def unwrapped_servers(servers):
 
 
 class NotionRoutedToolHost(ToolHost):
+    """Sends the Notion server's tools to [notion] (the policy host) and everything else to [others]. Of Notion's
+    tools only CHAT_NOTION_TOOLS can be listed or called; the app's writers (memory, backup) do not go through here."""
+
     def __init__(self, notion_server_id, notion, others):
         self._prefix = (notion_server_id + "__").lower()
         self._notion = notion
@@ -65,9 +80,18 @@ class NotionRoutedToolHost(ToolHost):
     def _is_notion(self, name):
         return name.lower().startswith(self._prefix)
 
+    def _compact(self, name):
+        """Our definition for the Notion tool [name], or None when the chat does not use that tool."""
+        d = CHAT_NOTION_TOOLS.get(name[len(self._prefix):]) if self._is_notion(name) else None
+        return None if d is None else ToolDef(name, d.description, d.input_schema_json)
+
     def list_tools(self):
-        return [t for t in self._notion.list_tools() if self._is_notion(t.name)] + \
+        return [d for t in self._notion.list_tools() if (d := self._compact(t.name)) is not None] + \
             [t for t in self._others.list_tools() if not self._is_notion(t.name)]
 
     def call(self, name, args_json):
-        return (self._notion if self._is_notion(name) else self._others).call(name, args_json)
+        if not self._is_notion(name):
+            return self._others.call(name, args_json)
+        if self._compact(name) is None:
+            return ToolResult("この操作は許可されていません", True, POLICY)
+        return self._notion.call(name, args_json)

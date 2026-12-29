@@ -588,6 +588,13 @@ class ChatController:
     def new_conversation(self):
         self._reset_conversation()
 
+    def start_conversation_with(self, cid):
+        """A new conversation with character [cid]; None keeps the current one."""
+        if cid is None or (self.state.character is not None and self.state.character.id == cid):
+            self.new_conversation()
+        else:
+            self.switch_character(cid)  # already starts a fresh conversation
+
     def switch_character(self, cid):
         if self.state.character is not None and self.state.character.id == cid:
             return

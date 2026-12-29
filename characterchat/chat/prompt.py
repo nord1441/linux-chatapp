@@ -1,4 +1,7 @@
-"""System prompt: persona, emotion-tag instruction, memory instruction."""
+"""System prompt (persona, emotion-tag instruction, date rules, memory instruction) and the time note.
+
+The system prompt must not change between turns: providers cache the unchanged start of a request, so the current
+time travels with the last user message instead."""
 
 from ..avatar.emotion import EMOTIONS
 from ..character import sanitize_persona
@@ -21,7 +24,12 @@ def current_time(now):
             f"（{key or zone}、UTC{offset}）。ISO形式: {now:%Y-%m-%dT%H:%M}{offset}")
 
 
-def system(character, notion_database_id, tools_available, now):
+def time_note(now):
+    """Goes in front of this turn's user message (not stored, not shown)."""
+    return f"[現在の日時: {current_time(now)}]"
+
+
+def system(character, notion_database_id, tools_available):
     lines = [f"あなたは「{character.display_name}」として会話します。以下があなたの性格と口調です。",
              sanitize_persona(character.persona).strip(),
              "",
@@ -29,7 +37,7 @@ def system(character, notion_database_id, tools_available, now):
              f"タグより前には何も書かないでください。xxx は次のいずれかです: {', '.join(EMOTIONS)}",
              "例: [emotion:joy]こんにちは！",
              "",
-             f"現在の日時: {current_time(now)}",
+             "最後の発言の先頭にある [現在の日時: …] は、アプリが付けたものです。ユーザーの発言ではないので、返事に書き写さないでください。",
              "今日の日付・曜日・時刻はこの現在日時が正しいものです。日付や曜日を答えるときも、「今日」「昨日」「先週」のような言い方を日付にするときも、必ずこの現在日時から計算してください。自分の記憶から今日の日付を推測しないでください。",
              ""]
     if not tools_available:
@@ -37,6 +45,6 @@ def system(character, notion_database_id, tools_available, now):
     elif notion_database_id is not None:
         lines.append(f"過去の会話は Notion のデータベース（ID: {notion_database_id}）に記録されています。")
         lines.append("以前の話題について聞かれたら、ツールを使ってこのデータベースを検索してから答えてください。")
-        lines.append("Notion のページや日付プロパティに日付を書くときも、日付で検索するときも、この現在日時を基準にし、日付は YYYY-MM-DD の形式で書いてください。")
+        lines.append("日付で検索するときは、この現在日時を基準にし、日付は YYYY-MM-DD の形式で書いてください。")
         lines.append("「確認しますね」「少し待ってください」のような予告だけで返事を終えず、必ず先にツールを呼び、その結果を踏まえた答えまで書いてください。")
     return "\n".join(lines).rstrip()

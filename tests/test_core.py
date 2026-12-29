@@ -18,7 +18,9 @@ from characterchat.mcp.tool_host import ToolHost, ToolResult, UNVERIFIED
 from characterchat.memory import ids, markup, parsers, text as notion_text
 from characterchat.memory.policy_host import PolicyToolHost
 from characterchat.memory.recorder import DONE, MemoryRecorder
-from characterchat.memory.routing import is_notion_like, is_notion_mcp_url
+from characterchat.memory.routing import NotionRoutedToolHost, is_notion_like, is_notion_mcp_url
+from characterchat.container import AppContainer
+from characterchat.data.secrets import MemorySecretStore
 from characterchat.memory.scope_policy import NotionScopePolicy, PAGE_UNAVAILABLE
 
 DB = "0123456789abcdef0123456789abcdef"
@@ -81,17 +83,21 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(ev[0], ("emotion", "joy"))
         self.assertEqual(ev[-1], ("complete", "やあ！", "joy"))
 
-    def test_every_request_carries_the_current_date_from_the_clock(self):
+    def test_the_current_date_travels_with_the_last_user_message_not_the_system_prompt(self):
         from datetime import datetime
         from zoneinfo import ZoneInfo
         llm = FakeLlm([[TextDelta("[emotion:joy]やあ"), Done()]])
         fixed = datetime(2026, 11, 14, 14, 5, tzinfo=ZoneInfo("Asia/Tokyo"))  # a Saturday
         list(ChatEngine(lambda: llm, FakeTools(), now=lambda: fixed).send(CHAR, [], "hi", "m"))
-        system = llm.requests[0].system
-        for want in ("2026年11月14日", "土曜日", "14時05分", "Asia/Tokyo", "UTC+09:00", "2026-11-14T14:05+09:00", "推測しない"):
-            self.assertIn(want, system)
+        req = llm.requests[0]
+        self.assertNotIn("2026年11月14日", req.system)
+        self.assertIn("推測しない", req.system)
+        last = req.messages[-1].text
+        self.assertTrue(last.startswith("[現在の日時: ") and last.endswith("]\nhi"), last)
+        for want in ("2026年11月14日", "土曜日", "14時05分", "Asia/Tokyo", "UTC+09:00", "2026-11-14T14:05+09:00"):
+            self.assertIn(want, last)
 
-    def test_the_date_is_read_at_the_start_of_each_turn(self):
+    def test_the_system_prompt_stays_identical_across_turns_so_it_can_be_cached(self):
         from datetime import datetime, timedelta
         from zoneinfo import ZoneInfo
         llm = FakeLlm([[TextDelta("[emotion:joy]a"), Done()], [TextDelta("[emotion:joy]b"), Done()]])
@@ -100,16 +106,16 @@ class EngineTest(unittest.TestCase):
         list(eng.send(CHAR, [], "x", "m"))
         t[0] += timedelta(minutes=2)
         list(eng.send(CHAR, [], "y", "m"))
-        self.assertIn("14日", llm.requests[0].system)
-        self.assertIn("15日", llm.requests[1].system)
+        self.assertEqual(llm.requests[0].system, llm.requests[1].system)
+        self.assertIn("14日", llm.requests[0].messages[-1].text)
+        self.assertIn("15日", llm.requests[1].messages[-1].text)
 
-    def test_notion_date_instruction_only_with_notion(self):
-        from datetime import datetime, timezone
+    def test_notion_search_date_instruction_only_with_notion(self):
         from characterchat.chat import prompt
-        now = datetime(2026, 11, 14, 5, 5, tzinfo=timezone.utc)
-        self.assertIn("UTC+00:00", prompt.system(CHAR, None, False, now))
-        self.assertIn("日付プロパティ", prompt.system(CHAR, DB, True, now))
-        self.assertNotIn("日付プロパティ", prompt.system(CHAR, None, True, now))
+        with_notion = prompt.system(CHAR, DB, True)
+        self.assertIn("YYYY-MM-DD", with_notion)
+        self.assertNotIn("日付プロパティ", with_notion)
+        self.assertNotIn("YYYY-MM-DD", prompt.system(CHAR, None, True))
 
     def test_tool_round(self):
         tools = FakeTools()
@@ -127,6 +133,57 @@ class EngineTest(unittest.TestCase):
     def test_no_key_fails(self):
         ev = list(ChatEngine(lambda: None, FakeTools()).send(CHAR, [], "q", "m"))
         self.assertEqual(ev[-1][0], "failed")
+
+
+class NotionRoutedToolHostTest(unittest.TestCase):
+    class Host(ToolHost):
+        def __init__(self, *names):
+            self.names, self.calls = names, []
+
+        def list_tools(self):
+            return [ToolDef(n, "長い説明" * 500, '{"type":"object"}') for n in self.names]
+
+        def call(self, name, args):
+            self.calls.append(name)
+            return ToolResult("ok", False)
+
+    def setUp(self):
+        self.notion = self.Host(*(f"n__notion-{x}" for x in ("search", "fetch", "create-pages", "update-page")))
+        self.others = self.Host("o__echo")
+        self.host = NotionRoutedToolHost("n", self.notion, self.others)
+
+    def test_the_chat_is_offered_only_search_and_fetch_with_short_definitions(self):
+        tools = self.host.list_tools()
+        self.assertEqual([t.name for t in tools], ["n__notion-search", "n__notion-fetch", "o__echo"])
+        for t, required in zip(tools, (["query"], ["id"])):
+            self.assertLess(len(t.description) + len(t.input_schema_json), 500)
+            self.assertEqual(json.loads(t.input_schema_json)["required"], required)
+        self.assertEqual(tools[-1], self.others.list_tools()[0])
+
+    def test_a_tool_the_server_does_not_list_is_not_invented(self):
+        host = NotionRoutedToolHost("n", self.Host("n__notion-search"), self.others)
+        self.assertEqual([t.name for t in host.list_tools()], ["n__notion-search", "o__echo"])
+
+    def test_the_chat_cannot_write_to_notion(self):
+        for name in ("n__notion-create-pages", "n__notion-update-page", "N__notion-update-page"):
+            self.assertTrue(self.host.call(name, "{}").is_error, name)
+        self.assertEqual(self.notion.calls, [])
+        self.host.call("n__notion-search", "{}")
+        self.assertEqual(self.notion.calls, ["n__notion-search"])
+
+
+class ModelListTest(unittest.TestCase):
+    def test_model_list_is_sorted_alphabetically_ignoring_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c = AppContainer(MemorySecretStore(), data_root=tmp, in_memory=True)
+
+            class Client:
+                def list_models_or_throw(self):
+                    return ["openai/gpt-b", "Qwen/q1", "google/gemma", "openai/GPT-a", "Qwen/q1"]
+
+            c.registry.client = lambda p: Client()
+            self.assertEqual(c.llm_settings.fetch_models("FASTMETAL"),
+                             ("ok", ["google/gemma", "openai/GPT-a", "openai/gpt-b", "Qwen/q1"]))
 
 
 class IdsTest(unittest.TestCase):

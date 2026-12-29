@@ -62,7 +62,7 @@ class DelayedReplyTest(unittest.TestCase):
         self.wait(lambda: ctl.state.typing or (not ctl.state.busy and self.llm.requests))
         self.wait(lambda: not ctl.state.busy)
         self.assertEqual(len(self.llm.requests), 1)  # one turn for both messages
-        self.assertEqual(self.llm.requests[0].messages[-1].text, "one\ntwo")
+        self.assertTrue(self.llm.requests[0].messages[-1].text.endswith("]\none\ntwo"))
         self.assertEqual([m.text for m in ctl.state.messages], ["one", "two", "ok"])
         self.assertTrue(ctl.state.online and not ctl.state.waiting and not ctl.state.typing)
         self.assertEqual(self.c.settings.pending_replies(), [])
@@ -91,7 +91,7 @@ class DelayedReplyTest(unittest.TestCase):
         self.assertTrue(ctl2.state.busy)
         self.wait(lambda: not ctl2.state.busy)
         self.assertEqual([m.text for m in ctl2.state.messages], ["hi", "ok"])
-        self.assertEqual(self.llm.requests[0].messages[-1].text, "hi")
+        self.assertTrue(self.llm.requests[0].messages[-1].text.endswith("]\nhi"))
 
     def test_adjacent_user_messages_are_merged_in_history(self):
         ctl = ChatController(self.c)

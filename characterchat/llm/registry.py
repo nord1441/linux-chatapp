@@ -142,7 +142,7 @@ class LlmSettingsService:
         if client is None:
             return ("nokey", None)
         try:
-            return ("ok", list(dict.fromkeys(client.list_models_or_throw())))
+            return ("ok", sorted(dict.fromkeys(client.list_models_or_throw()), key=str.lower))
         except LlmException as e:
             return ("fail", e.kind)
         except Exception:
