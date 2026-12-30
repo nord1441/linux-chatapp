@@ -3,6 +3,9 @@ runtime: org.gnome.Platform
 runtime-version: '51'
 sdk: org.gnome.Sdk
 command: characterchat
+# No separate .Debug extension: keeps the self-hosted repository small.
+build-options:
+  no-debuginfo: true
 finish-args:
   - --share=network
   - --share=ipc
@@ -29,6 +32,7 @@ modules:
           - build
           - build-dir
           - repo
+          - release
 
   - name: characterchat
     buildsystem: simple
@@ -39,6 +43,8 @@ modules:
       - python3 -m compileall -q /app/share/characterchat/python
       - install -Dm755 bin/characterchat /app/bin/characterchat
       - install -Dm644 data/THIRD_PARTY_LICENSES.txt /app/share/characterchat/THIRD_PARTY_LICENSES.txt
+      - install -Dm644 LICENSE /app/share/licenses/uk.nordtek.CharacterChat/LICENSE
+      - install -Dm644 data/THIRD_PARTY_LICENSES.txt /app/share/licenses/uk.nordtek.CharacterChat/THIRD_PARTY_LICENSES.txt
       - install -Dm644 data/uk.nordtek.CharacterChat.desktop /app/share/applications/uk.nordtek.CharacterChat.desktop
       - install -Dm644 data/uk.nordtek.CharacterChat.metainfo.xml /app/share/metainfo/uk.nordtek.CharacterChat.metainfo.xml
       - install -Dm644 data/icons/uk.nordtek.CharacterChat.svg /app/share/icons/hicolor/scalable/apps/uk.nordtek.CharacterChat.svg
@@ -50,5 +56,6 @@ modules:
           - build
           - build-dir
           - repo
+          - release
           - native
           - tests

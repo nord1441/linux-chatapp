@@ -72,6 +72,24 @@ flatpak run uk.nordtek.CharacterChat
 
 配布用の単一ファイル: `flatpak build-bundle repo CharacterChat.flatpak uk.nordtek.CharacterChat`
 
+### 公開（GitHub Pages の独自リポジトリ）
+
+配布物は公開リポジトリ `nord1441/flatpak`（Pages: <https://nord1441.github.io/flatpak/>）に置きます。利用者の入れ方:
+
+```sh
+flatpak install --user https://nord1441.github.io/flatpak/CharacterChat.flatpakref
+```
+
+公開手順（署名用の GPG 鍵が必要）:
+
+```sh
+GPG_KEY=<鍵のフィンガープリント> tools/publish-flatpak.sh
+```
+
+`release/site/` に公開内容ができるので、表示されるコマンドで push します。`release/repo/` は次回の差分更新に使うので残してください。
+公開側の git 履歴は肥大化を避けるため毎回1コミットに置き換えます（force push）。
+署名の秘密鍵を失うと利用者は入れ直しが必要になるので、バックアップしてください。
+
 サードパーティのソース（Saba, Bullet3, glm, spdlog v0.16.3, stb_image）は `native/third_party/` に同梱しているので、
 ビルドはオフラインで完結します。
 
@@ -130,3 +148,7 @@ APIキーとトークンはキーリングに保存し、ログには出しま�
 あなたが指定した別の Notion バックアップ用データベースに**平文**で保存されます（アプリ側での暗号化はありません）。
 **AI（LLM）はこのデータベースを読めず**、バックアップの内容が LLM プロバイダーに渡ることもありません。
 写真はバックアップに含まれず（入力した文字だけ。写真の中身は Notion に送られません）、キャラクターのモデル・モーション・背景も含まれません。
+
+## ライセンス
+
+MIT License（[LICENSE](LICENSE)）。同梱ライブラリのライセンスは [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) を参照してください。
